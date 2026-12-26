@@ -11,3 +11,4 @@
 ## Current notes
 - Klaviyo driver should keep source semantics isolated from orchestration logic.
 - Klaviyo driver now implements `CanonicalMetricDictionaryProviderInterface` to expose read-only canonical metric equivalences at aggregation time (`conversions`, `conversion_rate`, `roas_purchase`) while preserving raw synced metric names.
+- Phase 0 analysis and implementation plan drafted at `D:\laragon\www\apis-hub\docs\klaviyo-analysis-and-implementation-plan.md` (supersedes `klaviyo_driver_implementation_plan.md`); implementation is gated on user approval of Phase 0 and its Open Questions.
