@@ -59,9 +59,13 @@ class KlaviyoResetService
             );
 
             $tables = [
+                'channeled_events',
+                'channeled_campaigns',
+                'channeled_product_variants',
+                'channeled_product_categories',
                 'channeled_products',
                 'channeled_customers',
-                'channeled_accounts'
+                'channeled_accounts',
             ];
 
             foreach ($tables as $table) {
