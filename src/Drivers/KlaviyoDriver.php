@@ -576,45 +576,43 @@ class KlaviyoDriver implements
                 ($this->dataProcessor)($accountCollection, 'account');
             }
 
-            // 2. Email & SMS Campaigns + Campaign Messages
-            foreach (['email', 'sms'] as $channel) {
-                $this->assertShouldContinue($shouldContinue);
-                $api->getAllCampaignsAndProcess(
-                    channel: $channel,
-                    callback: function (array $campaigns, array $included) use ($remoteAccountId, $channel): void {
-                        $campCollection = KlaviyoConvert::campaigns($campaigns, $remoteAccountId, $channel);
-                        if ($campCollection->count() > 0) {
-                            ($this->dataProcessor)($campCollection, 'campaign');
+            // 2. Omnichannel Campaigns + Campaign Messages (rev 2026-10-15 omits messages.channel filter)
+            $this->assertShouldContinue($shouldContinue);
+            $api->getAllCampaignsAndProcess(
+                channel: null,
+                callback: function (array $campaigns, array $included) use ($remoteAccountId): void {
+                    $includedMessages = [];
+                    foreach ($included as $inc) {
+                        if (($inc['type'] ?? '') === 'campaign-message' && !empty($inc['id'])) {
+                            $includedMessages[(string) $inc['id']] = $inc;
                         }
+                    }
 
-                        $includedMessages = [];
-                        foreach ($included as $inc) {
-                            if (($inc['type'] ?? '') === 'campaign-message' && !empty($inc['id'])) {
-                                $includedMessages[(string) $inc['id']] = $inc;
-                            }
-                        }
+                    $campCollection = KlaviyoConvert::campaigns($campaigns, $remoteAccountId, 'email');
+                    if ($campCollection->count() > 0) {
+                        ($this->dataProcessor)($campCollection, 'campaign');
+                    }
 
-                        foreach ($campaigns as $campaign) {
-                            $campaignId = (string) ($campaign['id'] ?? '');
-                            $msgRefs = $campaign['relationships']['campaign-messages']['data'] ?? [];
-                            $msgs = [];
-                            foreach ($msgRefs as $ref) {
-                                $mid = (string) ($ref['id'] ?? '');
-                                if ($mid !== '' && isset($includedMessages[$mid])) {
-                                    $msgs[] = $includedMessages[$mid];
-                                }
-                            }
-                            if ($campaignId !== '' && $msgs !== []) {
-                                $msgCollection = KlaviyoConvert::messages($msgs, $campaignId, $remoteAccountId, 'campaign_message');
-                                if ($msgCollection->count() > 0) {
-                                    ($this->dataProcessor)($msgCollection, 'unit');
-                                }
+                    foreach ($campaigns as $campaign) {
+                        $campaignId = (string) ($campaign['id'] ?? '');
+                        $msgRefs = $campaign['relationships']['campaign-messages']['data'] ?? [];
+                        $msgs = [];
+                        foreach ($msgRefs as $ref) {
+                            $mid = (string) ($ref['id'] ?? '');
+                            if ($mid !== '' && isset($includedMessages[$mid])) {
+                                $msgs[] = $includedMessages[$mid];
                             }
                         }
-                    },
-                    shouldContinue: $shouldContinue,
-                );
-            }
+                        if ($campaignId !== '' && $msgs !== []) {
+                            $msgCollection = KlaviyoConvert::messages($msgs, $campaignId, $remoteAccountId, 'campaign_message');
+                            if ($msgCollection->count() > 0) {
+                                ($this->dataProcessor)($msgCollection, 'unit');
+                            }
+                        }
+                    }
+                },
+                shouldContinue: $shouldContinue,
+            );
 
             // 3. Flows + Flow Actions + Flow Messages
             $this->assertShouldContinue($shouldContinue);
@@ -947,8 +945,8 @@ class KlaviyoDriver implements
                 }
             } catch (Exception $e) {
                 $classification = KlaviyoErrorClassifier::classify($e);
-                if ($classification['category'] === 'quota') {
-                    $this->logger?->warning("Klaviyo Reporting API daily quota exceeded during {$reportType}; skipping remaining snapshots.");
+                if (in_array($classification['category'], ['quota', 'fatal_request'], true)) {
+                    $this->logger?->warning("Klaviyo Reporting API skipped during {$reportType} ({$classification['category']}): " . $e->getMessage());
                     return;
                 }
                 throw $e;

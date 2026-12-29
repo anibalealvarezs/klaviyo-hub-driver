@@ -63,13 +63,11 @@ final class KlaviyoDriverSyncTest extends TestCase
         $driver = $this->makeDriver([
             // 1. accounts
             new Response(200, [], json_encode(['data' => [['id' => 'ACC1', 'attributes' => ['contact_information' => ['organization_name' => 'Acme'], 'timezone' => 'UTC', 'preferred_currency' => 'USD']]]])),
-            // 2a. email campaigns
+            // 2. omnichannel campaigns (no channel filter on rev 2026-10-15)
             new Response(200, [], json_encode([
                 'data' => [['id' => 'C1', 'attributes' => ['name' => 'Promo'], 'relationships' => ['campaign-messages' => ['data' => [['id' => 'CM1', 'type' => 'campaign-message']]]]]],
                 'included' => [['id' => 'CM1', 'type' => 'campaign-message', 'attributes' => ['label' => 'Promo Msg', 'channel' => 'email']]],
             ])),
-            // 2b. sms campaigns
-            new Response(200, [], json_encode(['data' => []])),
             // 3. flows, actions, messages
             new Response(200, [], json_encode(['data' => [['id' => 'F1', 'attributes' => ['name' => 'Welcome']]]])),
             new Response(200, [], json_encode(['data' => [['id' => 'FA1']]])),
