@@ -125,7 +125,7 @@ class KlaviyoDriver implements
 
     public static function getCommonConfigKey(): ?string
     {
-        return null;
+        return 'klaviyo';
     }
 
     public static function storeCredentials(array $credentials): void
