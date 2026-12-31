@@ -75,9 +75,9 @@ final class KlaviyoDriverSyncTest extends TestCase
             // 4. lists, segments
             new Response(200, [], json_encode(['data' => [['id' => 'L1', 'attributes' => ['name' => 'Main']]]])),
             new Response(200, [], json_encode(['data' => [['id' => 'S1', 'attributes' => ['name' => 'VIP']]]])),
-            // 5. catalog items, variants, categories
-            new Response(200, [], json_encode(['data' => [['id' => 'P1', 'attributes' => ['title' => 'Hat']]]])),
-            new Response(200, [], json_encode(['data' => [['id' => 'V1', 'attributes' => ['sku' => 'HAT-S']]]])),
+            // 5. catalog variants (nested onto items), items, categories
+            new Response(200, [], json_encode(['data' => [['id' => 'V1', 'attributes' => ['sku' => 'HAT-S'], 'relationships' => ['item' => ['data' => ['id' => 'P1', 'type' => 'catalog-item']]]]]])),
+            new Response(200, [], json_encode(['data' => [['id' => 'P1', 'attributes' => ['title' => 'Hat', 'custom_metadata' => ['vendor' => 'Acme Co']], 'relationships' => ['categories' => ['data' => [['id' => 'CAT1', 'type' => 'catalog-category']]]]]]])),
             new Response(200, [], json_encode(['data' => [['id' => 'CAT1', 'attributes' => ['name' => 'Hats']]]])),
             // 6. profiles
             new Response(200, [], json_encode(['data' => [['id' => 'PR1', 'attributes' => ['email' => 'u@example.com']]]])),
@@ -87,8 +87,12 @@ final class KlaviyoDriverSyncTest extends TestCase
         ], $history);
 
         $processedTypes = [];
-        $driver->setDataProcessor(static function ($collection, $entityType) use (&$processedTypes): void {
+        $processedProducts = [];
+        $driver->setDataProcessor(static function ($collection, $entityType) use (&$processedTypes, &$processedProducts): void {
             $processedTypes[] = $entityType;
+            if ($entityType === 'product') {
+                $processedProducts = $collection->toArray();
+            }
         });
 
         $response = $driver->sync(
@@ -100,6 +104,7 @@ final class KlaviyoDriverSyncTest extends TestCase
         $this->assertSame(200, $response->getStatusCode());
         $this->assertSame([
             'account',
+            'store',
             'campaign',
             'unit',
             'campaign',
@@ -107,10 +112,14 @@ final class KlaviyoDriverSyncTest extends TestCase
             'list',
             'list',
             'product',
-            'product_variant',
             'product_category',
             'customer',
         ], $processedTypes);
+        $this->assertCount(1, $processedProducts);
+        $this->assertCount(1, $processedProducts[0]->variants);
+        $this->assertSame('HAT-S', $processedProducts[0]->variants[0]->sku);
+        $this->assertCount(1, $processedProducts[0]->categories);
+        $this->assertSame('Acme Co', $processedProducts[0]->vendor);
     }
 
     public function testSyncMetricsChunksOverOneYearAndStreamsPlacedOrderEvents(): void
@@ -119,22 +128,32 @@ final class KlaviyoDriverSyncTest extends TestCase
         $driver = $this->makeDriver([
             // accounts
             new Response(200, [], json_encode(['data' => [['id' => 'ACC1', 'attributes' => ['timezone' => 'UTC', 'preferred_currency' => 'USD']]]])),
-            // metrics (only Received Email + Placed Order configured in mock)
+            // metrics (Received Email + Placed Order + Started Checkout)
             new Response(200, [], json_encode(['data' => [
                 ['id' => 'M_SEND', 'attributes' => ['name' => 'Received Email', 'integration' => ['name' => 'Klaviyo']]],
                 ['id' => 'M_PO', 'attributes' => ['name' => 'Placed Order', 'integration' => ['name' => 'Shopify']]],
+                ['id' => 'M_SC', 'attributes' => ['name' => 'Started Checkout', 'integration' => ['name' => 'Shopify']]],
             ]])),
-            // Chunk 1 (365 days): Received Email ($message), Placed Order ($attributed_message), Placed Order ($attributed_flow)
+            // Chunk 1 (365 days): Received Email ($message), Placed Order ($attributed_message, $attributed_flow), Started Checkout ($attributed_message, $attributed_flow)
             new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2025-01-01'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [50]]]]]]])),
             new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2025-01-01'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [2], 'sum_value' => [100.0]]]]]]])),
             new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2025-01-01'], 'data' => [['dimensions' => ['FLW1'], 'measurements' => ['count' => [1], 'sum_value' => [50.0]]]]]]])),
-            // Chunk 2 (remaining days): same 3 calls
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2025-01-01'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [3], 'sum_value' => [150.0]]]]]]])),
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2025-01-01'], 'data' => [['dimensions' => ['FLW1'], 'measurements' => ['count' => [1], 'sum_value' => [50.0]]]]]]])),
+            // Chunk 2 (remaining days): same 5 calls
             new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-01-02'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [25]]]]]]])),
             new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-01-02'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [1], 'sum_value' => [75.0]]]]]]])),
             new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-01-02'], 'data' => [['dimensions' => ['FLW1'], 'measurements' => ['count' => [0], 'sum_value' => [0.0]]]]]]])),
-            // Track B: Placed Order atomic events
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-01-02'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [2], 'sum_value' => [120.0]]]]]]])),
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-01-02'], 'data' => [['dimensions' => ['FLW1'], 'measurements' => ['count' => [0], 'sum_value' => [0.0]]]]]]])),
+            // Track B: Placed Order atomic events (with Discount Code -> price_rule + order)
             new Response(200, [], json_encode([
-                'data' => [['id' => 'E1', 'attributes' => ['datetime' => '2026-01-02T10:00:00Z', 'event_properties' => ['$value' => 75.0]], 'relationships' => ['profile' => ['data' => ['id' => 'P1', 'type' => 'profile']]]]],
+                'data' => [['id' => 'E1', 'attributes' => ['datetime' => '2026-01-02T10:00:00Z', 'event_properties' => ['$value' => 75.0, 'Discount Code' => 'WELCOME10']], 'relationships' => ['profile' => ['data' => ['id' => 'P1', 'type' => 'profile']]]]],
+                'included' => [['type' => 'profile', 'id' => 'P1', 'attributes' => ['email' => 'buyer@example.com']]],
+            ])),
+            // Track B2: Started Checkout events -> event + cart
+            new Response(200, [], json_encode([
+                'data' => [['id' => 'E2', 'attributes' => ['datetime' => '2026-01-02T09:30:00Z', 'event_properties' => ['$value' => 75.0, 'CheckoutURL' => 'https://shop.example.com/checkouts/abc']], 'relationships' => ['profile' => ['data' => ['id' => 'P1', 'type' => 'profile']]]]],
                 'included' => [['type' => 'profile', 'id' => 'P1', 'attributes' => ['email' => 'buyer@example.com']]],
             ])),
         ], $history);
@@ -148,7 +167,18 @@ final class KlaviyoDriverSyncTest extends TestCase
         $response = $driver->sync(new DateTime('2025-01-01'), new DateTime('2026-02-05'));
 
         $this->assertSame(200, $response->getStatusCode());
-        $this->assertSame(['metric', 'metric', 'metric', 'metric', 'metric', 'metric', 'event'], $processedTypes);
+        $this->assertSame(['metric', 'metric', 'metric', 'metric', 'metric', 'metric', 'metric', 'metric', 'metric', 'metric', 'event', 'price_rule', 'order', 'event', 'cart'], $processedTypes);
+
+        // Verify all 6 pre-aggregation rules are declared
+        $rules = KlaviyoDriver::getPreAggregationRules();
+        $this->assertSame([
+            'placed_order_events',
+            'started_checkout_events',
+            'added_to_cart_events',
+            'refunded_order_events',
+            'cancelled_order_events',
+            'store_conversions',
+        ], array_keys($rules));
     }
 
     public function testSyncAbortsWhenShouldContinueReturnsFalse(): void

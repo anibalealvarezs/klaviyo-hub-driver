@@ -25,6 +25,81 @@ class KlaviyoConvert
         return hash('sha256', json_encode([$accountId, $sourceId], JSON_THROW_ON_ERROR));
     }
 
+    public static function storePlatformId(string $accountId, string $storeKey = 'default'): string
+    {
+        return self::commerceId($accountId, 'store:' . $storeKey);
+    }
+
+    public static function extractHost(?string $url): ?string
+    {
+        if (!is_string($url) || trim($url) === '') {
+            return null;
+        }
+        $trimmed = trim($url);
+        if (!str_contains($trimmed, '://')) {
+            $trimmed = 'https://' . $trimmed;
+        }
+        $host = parse_url($trimmed, PHP_URL_HOST);
+
+        return is_string($host) && $host !== '' ? strtolower(rtrim($host, '.')) : null;
+    }
+
+    /**
+     * Synthesizes a ChanneledStore entity for a Klaviyo account so CommerceProcessor
+     * can unify stores, orders, products, categories, and customers across channels by domain.
+     *
+     * @param array<int, string> $extraDomains
+     */
+    public static function store(
+        array $accountData,
+        string $accountId,
+        ?string $domain = null,
+        array $extraDomains = [],
+    ): ArrayCollection {
+        $attrs = is_array($accountData['attributes'] ?? null) ? $accountData['attributes'] : [];
+        $contact = is_array($attrs['contact_information'] ?? null) ? $attrs['contact_information'] : [];
+        $websiteHost = self::extractHost(isset($contact['website_url']) ? (string) $contact['website_url'] : null);
+        $primaryDomain = self::extractHost($domain) ?? $websiteHost;
+        $matchDomains = array_values(array_unique(array_filter(array_map(
+            static fn ($d) => self::extractHost(is_string($d) ? $d : null),
+            array_merge([$websiteHost, $primaryDomain], $extraDomains)
+        ))));
+
+        $storePlatformId = self::storePlatformId($accountId);
+        $name = (string) ($contact['organization_name'] ?? $accountId);
+        $currency = !empty($attrs['preferred_currency']) ? (string) $attrs['preferred_currency'] : null;
+
+        $rows = [[
+            '_store_platform_id' => $storePlatformId,
+            '_date' => $attrs['created'] ?? date('Y-m-d H:i:s'),
+            'id' => $storePlatformId,
+            'name' => $name,
+            'owner_platform_id' => $accountId,
+            'account_id' => $accountId,
+            'domain' => $primaryDomain,
+            'match_domains' => $matchDomains,
+            'currency_code' => $currency,
+            'platform' => 'klaviyo',
+        ]];
+
+        return UniversalEntityConverter::convert($rows, [
+            'channel' => 'klaviyo',
+            'platform_id_field' => '_store_platform_id',
+            'date_field' => '_date',
+            'mapping' => [
+                'title' => 'name',
+                'name' => 'name',
+                'category' => static fn (): string => AssetCategory::RESOURCE->value,
+                'owner_platform_id' => static fn (): string => $accountId,
+                'account_id' => static fn (): string => $accountId,
+                'domain' => 'domain',
+                'match_domains' => 'match_domains',
+                'currency_code' => 'currency_code',
+                'platform' => 'platform',
+            ],
+        ]);
+    }
+
     /**
      * Converts Klaviyo accounts (GET /api/accounts) into UniversalEntity objects.
      */
@@ -245,8 +320,9 @@ class KlaviyoConvert
     /**
      * Converts Klaviyo profiles (GET /api/profiles) into ChanneledCustomer entities with identity_hash.
      */
-    public static function customers(array $profiles, string $accountId): ArrayCollection
+    public static function customers(array $profiles, string $accountId, ?string $storePlatformId = null): ArrayCollection
     {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
         $now = date('Y-m-d H:i:s');
         $rows = [];
         foreach ($profiles as $profile) {
@@ -269,9 +345,11 @@ class KlaviyoConvert
                 '_location' => is_array($attrs['location'] ?? null) ? $attrs['location'] : [],
                 '_predictive_analytics' => is_array($attrs['predictive_analytics'] ?? null) ? $attrs['predictive_analytics'] : [],
                 '_subscriptions' => is_array($attrs['subscriptions'] ?? null) ? $attrs['subscriptions'] : [],
+                'store_platform_id' => $resolvedStoreId,
                 '_data' => array_merge($profile, [
                     'account_id' => $accountId,
                     'identity_hash' => $identityHash,
+                    'store_platform_id' => $resolvedStoreId,
                 ]),
             ]);
         }
@@ -289,6 +367,7 @@ class KlaviyoConvert
                 'location' => '_location',
                 'predictive_analytics' => '_predictive_analytics',
                 'subscriptions' => '_subscriptions',
+                'storePlatformId' => 'store_platform_id',
                 'account_id' => static fn (): string => $accountId,
                 'channeledAccountId' => static fn (): string => $accountId,
                 'data' => '_data',
@@ -366,10 +445,307 @@ class KlaviyoConvert
     }
 
     /**
-     * Converts Klaviyo catalog items into account-namespaced Product entities.
+     * Converts Klaviyo Placed Order events into ChanneledOrder entities linked to the
+     * account's synthetic store so CommerceProcessor reconciles them with Shopify/canonical orders.
      */
-    public static function products(array $items, string $accountId): ArrayCollection
-    {
+    public static function ordersFromEvents(
+        array $events,
+        array $includedProfiles,
+        string $accountId,
+        ?string $storePlatformId = null,
+        ?string $storeCurrency = null,
+    ): ArrayCollection {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
+        $profileEmailMap = [];
+        foreach ($includedProfiles as $inc) {
+            if (($inc['type'] ?? '') === 'profile' && !empty($inc['id'])) {
+                $email = strtolower(trim((string) ($inc['attributes']['email'] ?? '')));
+                if ($email !== '') {
+                    $profileEmailMap[(string) $inc['id']] = $email;
+                }
+            }
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $rows = [];
+        foreach ($events as $event) {
+            $eventId = (string) ($event['id'] ?? '');
+            if ($eventId === '') {
+                continue;
+            }
+            $attrs = is_array($event['attributes'] ?? null) ? $event['attributes'] : [];
+            $props = is_array($attrs['event_properties'] ?? null) ? $attrs['event_properties'] : [];
+            $extra = is_array($props['$extra'] ?? null) ? $props['$extra'] : [];
+
+            $sourceOrderId = trim((string) (
+                $props['$event_id']
+                ?? $props['OrderId']
+                ?? $extra['id']
+                ?? $eventId
+            ));
+            if ($sourceOrderId === '') {
+                continue;
+            }
+
+            $profileId = (string) ($event['relationships']['profile']['data']['id'] ?? '');
+            $email = $profileEmailMap[$profileId]
+                ?? strtolower(trim((string) ($props['$email'] ?? $props['email'] ?? $extra['email'] ?? '')));
+            $identityHash = $email !== '' ? md5($email) : $profileId;
+            $value = $props['$value'] ?? $props['value'] ?? $extra['total_price'] ?? null;
+            $currency = $props['$currency_code'] ?? $props['Currency'] ?? $extra['currency'] ?? $storeCurrency;
+
+            $rawLines = is_array($extra['line_items'] ?? null)
+                ? $extra['line_items']
+                : (is_array($props['Items'] ?? null) ? $props['Items'] : []);
+            $scopedLines = [];
+            foreach ($rawLines as $line) {
+                if (!is_array($line)) {
+                    continue;
+                }
+                $rawProdId = (string) ($line['product_id'] ?? $line['ProductID'] ?? '');
+                $rawVarId = (string) ($line['variant_id'] ?? $line['VariantID'] ?? '');
+                $scopedLines[] = [
+                    'product_id' => $rawProdId !== '' ? self::commerceId($accountId, 'item:' . $rawProdId) : null,
+                    'variant_id' => $rawVarId !== '' ? self::commerceId($accountId, 'variant:' . $rawVarId) : null,
+                    'sku' => $line['sku'] ?? $line['SKU'] ?? null,
+                    'title' => $line['title'] ?? $line['name'] ?? $line['ProductName'] ?? null,
+                    'quantity' => isset($line['quantity']) && is_numeric($line['quantity'])
+                        ? (int) $line['quantity']
+                        : (isset($line['Quantity']) && is_numeric($line['Quantity']) ? (int) $line['Quantity'] : 1),
+                    'price' => isset($line['price']) && is_numeric($line['price'])
+                        ? (float) $line['price']
+                        : (isset($line['ItemPrice']) && is_numeric($line['ItemPrice']) ? (float) $line['ItemPrice'] : null),
+                ];
+            }
+
+            $discountCodes = [];
+            if (!empty($props['Discount Code']) && is_string($props['Discount Code'])) {
+                $discountCodes[] = trim($props['Discount Code']);
+            }
+            if (is_array($extra['discount_codes'] ?? null)) {
+                foreach ($extra['discount_codes'] as $dc) {
+                    $code = is_array($dc) ? ($dc['code'] ?? null) : (is_string($dc) ? $dc : null);
+                    if (is_string($code) && trim($code) !== '') {
+                        $discountCodes[] = trim($code);
+                    }
+                }
+            }
+
+            $promos = array_map(
+                static fn (string $code): array => ['code' => $code],
+                array_values(array_unique($discountCodes))
+            );
+
+            $rows[] = array_merge($event, [
+                '_order_platform_id' => self::commerceId($accountId, 'order:' . $sourceOrderId),
+                '_date' => $attrs['datetime'] ?? $attrs['timestamp'] ?? $now,
+                'source_order_id' => $sourceOrderId,
+                'store_platform_id' => $resolvedStoreId,
+                'account_id' => $accountId,
+                'promos' => $promos,
+                '_customer' => ($profileId !== '' || $email !== '') ? (object) [
+                    'id' => $profileId !== '' ? $profileId : null,
+                    'email' => $email !== '' ? $email : null,
+                ] : null,
+                '_lines' => $scopedLines,
+                '_discount_codes' => array_values(array_unique($discountCodes)),
+                '_total_amount' => is_numeric($value) ? (float) $value : null,
+                '_currency' => is_string($currency) && $currency !== '' ? $currency : null,
+                '_financial_status' => is_string($extra['financial_status'] ?? null) ? $extra['financial_status'] : null,
+                '_campaign_id' => $props['$attributed_message'] ?? $props['$attributed_flow'] ?? null,
+                '_identity_hash' => $identityHash,
+            ]);
+        }
+
+        return UniversalEntityConverter::convert($rows, [
+            'channel' => 'klaviyo',
+            'platform_id_field' => '_order_platform_id',
+            'date_field' => '_date',
+            'mapping' => [
+                'customer' => '_customer',
+                'lineItems' => '_lines',
+                'discountCodes' => '_discount_codes',
+                'storePlatformId' => 'store_platform_id',
+                'source_order_id' => 'source_order_id',
+                'account_id' => static fn (): string => $accountId,
+                'campaign_id' => '_campaign_id',
+                'total_amount' => '_total_amount',
+                'currency' => '_currency',
+                'financial_status' => '_financial_status',
+                'identity_hash' => '_identity_hash',
+            ],
+        ]);
+    }
+
+    /**
+     * Converts discount codes observed on Placed Order events into PriceRule + Discount records
+     * so CommerceProcessor creates price_rules, channeled_price_rules, discounts, and channeled_discounts
+     * and links them on channeled_order_channeled_discounts.
+     */
+    public static function priceRulesFromEvents(
+        array $events,
+        string $accountId,
+        ?string $storePlatformId = null,
+    ): ArrayCollection {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
+        $now = date('Y-m-d H:i:s');
+        $seen = [];
+        $rows = [];
+
+        foreach ($events as $event) {
+            $attrs = is_array($event['attributes'] ?? null) ? $event['attributes'] : [];
+            $props = is_array($attrs['event_properties'] ?? null) ? $attrs['event_properties'] : [];
+            $extra = is_array($props['$extra'] ?? null) ? $props['$extra'] : [];
+            $date = $attrs['datetime'] ?? $attrs['timestamp'] ?? $now;
+
+            $codes = [];
+            if (!empty($props['Discount Code']) && is_string($props['Discount Code'])) {
+                $codes[] = trim($props['Discount Code']);
+            }
+            if (is_array($extra['discount_codes'] ?? null)) {
+                foreach ($extra['discount_codes'] as $dc) {
+                    $code = is_array($dc) ? ($dc['code'] ?? null) : (is_string($dc) ? $dc : null);
+                    if (is_string($code) && trim($code) !== '') {
+                        $codes[] = trim($code);
+                    }
+                }
+            }
+
+            foreach (array_unique($codes) as $code) {
+                $normKey = strtolower($code);
+                if (isset($seen[$normKey])) {
+                    continue;
+                }
+                $seen[$normKey] = true;
+                $identity = self::commerceId($accountId, 'discount:' . $code);
+                $rows[] = [
+                    '_rule_platform_id' => self::commerceId($accountId, 'price_rule:' . $code),
+                    '_date' => $date,
+                    'store_platform_id' => $resolvedStoreId,
+                    'account_id' => $accountId,
+                    'title' => $code,
+                    'codes' => [[
+                        'identity' => $identity,
+                        'code' => $code,
+                        'created_at_foreign' => $date,
+                    ]],
+                ];
+            }
+        }
+
+        if ($rows === []) {
+            return new ArrayCollection();
+        }
+
+        return UniversalEntityConverter::convert($rows, [
+            'channel' => 'klaviyo',
+            'platform_id_field' => '_rule_platform_id',
+            'date_field' => '_date',
+            'mapping' => [
+                'storePlatformId' => 'store_platform_id',
+                'title' => 'title',
+                'codes' => 'codes',
+                'account_id' => static fn (): string => $accountId,
+            ],
+        ]);
+    }
+
+    /**
+     * Converts Klaviyo Started Checkout / Added to Cart events into ChanneledCart entities.
+     */
+    public static function cartsFromEvents(
+        array $events,
+        array $includedProfiles,
+        string $accountId,
+        ?string $storePlatformId = null,
+        ?string $storeCurrency = null,
+    ): ArrayCollection {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
+        $profileEmailMap = [];
+        foreach ($includedProfiles as $inc) {
+            if (($inc['type'] ?? '') === 'profile' && !empty($inc['id'])) {
+                $email = strtolower(trim((string) ($inc['attributes']['email'] ?? '')));
+                if ($email !== '') {
+                    $profileEmailMap[(string) $inc['id']] = $email;
+                }
+            }
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $rows = [];
+        foreach ($events as $event) {
+            $eventId = (string) ($event['id'] ?? '');
+            if ($eventId === '') {
+                continue;
+            }
+            $attrs = is_array($event['attributes'] ?? null) ? $event['attributes'] : [];
+            $props = is_array($attrs['event_properties'] ?? null) ? $attrs['event_properties'] : [];
+            $extra = is_array($props['$extra'] ?? null) ? $props['$extra'] : [];
+
+            $sourceCartId = trim((string) (
+                $props['$event_id']
+                ?? $extra['token']
+                ?? $extra['checkout_id']
+                ?? $eventId
+            ));
+            if ($sourceCartId === '') {
+                continue;
+            }
+
+            $profileId = (string) ($event['relationships']['profile']['data']['id'] ?? '');
+            $email = $profileEmailMap[$profileId]
+                ?? strtolower(trim((string) ($props['$email'] ?? $props['email'] ?? $extra['email'] ?? '')));
+            $value = $props['$value'] ?? $props['value'] ?? $extra['total_price'] ?? null;
+            $currency = $props['$currency_code'] ?? $props['Currency'] ?? $extra['currency'] ?? $storeCurrency;
+
+            $rows[] = array_merge($event, [
+                '_cart_platform_id' => self::commerceId($accountId, 'cart:' . $sourceCartId),
+                '_date' => $attrs['datetime'] ?? $attrs['timestamp'] ?? $now,
+                'source_cart_id' => $sourceCartId,
+                'store_platform_id' => $resolvedStoreId,
+                'account_id' => $accountId,
+                'email' => $email !== '' ? $email : null,
+                'identity_hash' => $email !== '' ? md5($email) : $profileId,
+                'checkout_url' => $extra['checkout_url'] ?? $props['CheckoutURL'] ?? null,
+                'order_total' => is_numeric($value) ? (float) $value : null,
+                'currency_code' => is_string($currency) && $currency !== '' ? $currency : null,
+            ]);
+        }
+
+        if ($rows === []) {
+            return new ArrayCollection();
+        }
+
+        return UniversalEntityConverter::convert($rows, [
+            'channel' => 'klaviyo',
+            'platform_id_field' => '_cart_platform_id',
+            'date_field' => '_date',
+            'mapping' => [
+                'storePlatformId' => 'store_platform_id',
+                'source_cart_id' => 'source_cart_id',
+                'account_id' => static fn (): string => $accountId,
+                'email' => 'email',
+                'identity_hash' => 'identity_hash',
+                'checkout_url' => 'checkout_url',
+                'order_total' => 'order_total',
+                'currency_code' => 'currency_code',
+            ],
+        ]);
+    }
+
+    /**
+     * Converts Klaviyo catalog items into account-namespaced Product entities,
+     * nesting variants, categories, and vendor so ProductProcessor persists all of them atomically.
+     *
+     * @param array<string, array<int, array<string, mixed>>> $variantsByItem
+     */
+    public static function products(
+        array $items,
+        string $accountId,
+        ?string $storePlatformId = null,
+        array $variantsByItem = [],
+    ): ArrayCollection {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
         $now = date('Y-m-d H:i:s');
         $rows = [];
         foreach ($items as $item) {
@@ -378,15 +754,73 @@ class KlaviyoConvert
                 continue;
             }
             $attrs = is_array($item['attributes'] ?? null) ? $item['attributes'] : [];
+            $customMeta = is_array($attrs['custom_metadata'] ?? null) ? $attrs['custom_metadata'] : [];
+            $externalId = (string) ($attrs['external_id'] ?? $sourceId);
+
+            // Build nested variant objects expected by ProductProcessor::processProducts()
+            $nestedVariants = [];
+            foreach ($variantsByItem[$sourceId] ?? [] as $variant) {
+                $vSourceId = (string) ($variant['id'] ?? '');
+                if ($vSourceId === '') {
+                    continue;
+                }
+                $vAttrs = is_array($variant['attributes'] ?? null) ? $variant['attributes'] : [];
+                $vExternalId = (string) ($vAttrs['external_id'] ?? $vSourceId);
+                $nestedVariants[] = (object) [
+                    'platformId' => self::commerceId($accountId, 'variant:' . $vExternalId),
+                    'sku' => (string) ($vAttrs['sku'] ?? $vExternalId),
+                    'platformCreatedAt' => $vAttrs['created'] ?? $vAttrs['updated'] ?? $now,
+                    'data' => array_merge($variant, [
+                        'source_id' => $vExternalId,
+                        'store_platform_id' => $resolvedStoreId,
+                        'account_id' => $accountId,
+                        'title' => (string) ($vAttrs['title'] ?? $vSourceId),
+                        'sku' => (string) ($vAttrs['sku'] ?? $vExternalId),
+                        'price' => isset($vAttrs['price']) && is_numeric($vAttrs['price']) ? (float) $vAttrs['price'] : null,
+                        'inventory_quantity' => isset($vAttrs['inventory_quantity']) && is_numeric($vAttrs['inventory_quantity'])
+                            ? (int) $vAttrs['inventory_quantity']
+                            : null,
+                    ]),
+                ];
+            }
+
+            // Build nested category references from item relationships so ProductProcessor links pivots
+            $nestedCategories = [];
+            $catRefs = $item['relationships']['categories']['data'] ?? [];
+            foreach (is_array($catRefs) ? $catRefs : [] as $catRef) {
+                $catId = (string) ($catRef['id'] ?? '');
+                if ($catId === '') {
+                    continue;
+                }
+                $nestedCategories[] = (object) [
+                    'platformId' => self::commerceId($accountId, 'category:' . $catId),
+                    'isSmartCollection' => false,
+                    'platformCreatedAt' => $attrs['created'] ?? $attrs['updated'] ?? $now,
+                    'data' => [
+                        'id' => $catId,
+                        'source_id' => $catId,
+                        'store_platform_id' => $resolvedStoreId,
+                        'account_id' => $accountId,
+                    ],
+                ];
+            }
+
+            $vendor = $customMeta['vendor'] ?? $customMeta['brand'] ?? $attrs['vendor'] ?? null;
+
             $rows[] = array_merge($item, [
-                '_commerce_id' => self::commerceId($accountId, 'item:' . $sourceId),
-                '_source_id' => $sourceId,
+                '_commerce_id' => self::commerceId($accountId, 'item:' . $externalId),
+                '_source_id' => $externalId,
+                'source_id' => $externalId,
+                'store_platform_id' => $resolvedStoreId,
                 '_date' => $attrs['created'] ?? $attrs['updated'] ?? $now,
                 '_title' => (string) ($attrs['title'] ?? $sourceId),
-                '_sku' => (string) ($attrs['external_id'] ?? $sourceId),
+                '_sku' => $externalId,
                 '_price' => isset($attrs['price']) && is_numeric($attrs['price']) ? (float) $attrs['price'] : null,
                 '_url' => $attrs['url'] ?? null,
                 '_image_url' => $attrs['image_full_url'] ?? null,
+                '_vendor' => is_string($vendor) && trim($vendor) !== '' ? trim($vendor) : null,
+                '_variants' => $nestedVariants,
+                '_categories' => $nestedCategories,
             ]);
         }
 
@@ -396,11 +830,15 @@ class KlaviyoConvert
             'date_field' => '_date',
             'mapping' => [
                 'source_id' => '_source_id',
+                'storePlatformId' => 'store_platform_id',
                 'title' => '_title',
                 'sku' => '_sku',
                 'price' => '_price',
                 'url' => '_url',
                 'image_url' => '_image_url',
+                'vendor' => '_vendor',
+                'variants' => '_variants',
+                'categories' => '_categories',
                 'account_id' => static fn (): string => $accountId,
                 'channeledAccountId' => static fn (): string => $accountId,
             ],
@@ -410,8 +848,9 @@ class KlaviyoConvert
     /**
      * Converts Klaviyo catalog variants into account-namespaced ProductVariant entities.
      */
-    public static function productVariants(array $variants, string $accountId): ArrayCollection
+    public static function productVariants(array $variants, string $accountId, ?string $storePlatformId = null): ArrayCollection
     {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
         $now = date('Y-m-d H:i:s');
         $rows = [];
         foreach ($variants as $variant) {
@@ -420,12 +859,15 @@ class KlaviyoConvert
                 continue;
             }
             $attrs = is_array($variant['attributes'] ?? null) ? $variant['attributes'] : [];
+            $externalId = (string) ($attrs['external_id'] ?? $sourceId);
             $rows[] = array_merge($variant, [
-                '_commerce_id' => self::commerceId($accountId, 'variant:' . $sourceId),
-                '_source_id' => $sourceId,
+                '_commerce_id' => self::commerceId($accountId, 'variant:' . $externalId),
+                '_source_id' => $externalId,
+                'source_id' => $externalId,
+                'store_platform_id' => $resolvedStoreId,
                 '_date' => $attrs['created'] ?? $attrs['updated'] ?? $now,
                 '_title' => (string) ($attrs['title'] ?? $sourceId),
-                '_sku' => (string) ($attrs['sku'] ?? $attrs['external_id'] ?? $sourceId),
+                '_sku' => (string) ($attrs['sku'] ?? $externalId),
                 '_price' => isset($attrs['price']) && is_numeric($attrs['price']) ? (float) $attrs['price'] : null,
                 '_inventory_quantity' => isset($attrs['inventory_quantity']) && is_numeric($attrs['inventory_quantity'])
                     ? (int) $attrs['inventory_quantity']
@@ -439,6 +881,7 @@ class KlaviyoConvert
             'date_field' => '_date',
             'mapping' => [
                 'source_id' => '_source_id',
+                'storePlatformId' => 'store_platform_id',
                 'title' => '_title',
                 'sku' => '_sku',
                 'price' => '_price',
@@ -452,8 +895,9 @@ class KlaviyoConvert
     /**
      * Converts Klaviyo catalog categories into account-namespaced ProductCategory entities.
      */
-    public static function productCategories(array $categories, string $accountId): ArrayCollection
+    public static function productCategories(array $categories, string $accountId, ?string $storePlatformId = null): ArrayCollection
     {
+        $resolvedStoreId = $storePlatformId ?? self::storePlatformId($accountId);
         $now = date('Y-m-d H:i:s');
         $rows = [];
         foreach ($categories as $category) {
@@ -462,12 +906,15 @@ class KlaviyoConvert
                 continue;
             }
             $attrs = is_array($category['attributes'] ?? null) ? $category['attributes'] : [];
+            $externalId = (string) ($attrs['external_id'] ?? $sourceId);
             $rows[] = array_merge($category, [
-                '_commerce_id' => self::commerceId($accountId, 'category:' . $sourceId),
-                '_source_id' => $sourceId,
+                '_commerce_id' => self::commerceId($accountId, 'category:' . $externalId),
+                '_source_id' => $externalId,
+                'source_id' => $externalId,
+                'store_platform_id' => $resolvedStoreId,
                 '_date' => $attrs['created'] ?? $attrs['updated'] ?? $now,
                 '_title' => (string) ($attrs['name'] ?? $sourceId),
-                '_external_id' => (string) ($attrs['external_id'] ?? $sourceId),
+                '_external_id' => $externalId,
             ]);
         }
 
@@ -477,6 +924,7 @@ class KlaviyoConvert
             'date_field' => '_date',
             'mapping' => [
                 'source_id' => '_source_id',
+                'storePlatformId' => 'store_platform_id',
                 'title' => '_title',
                 'external_id' => '_external_id',
                 'account_id' => static fn (): string => $accountId,
@@ -518,6 +966,7 @@ class KlaviyoConvert
             '$attributed_channel' => 'message_channel',
             '$campaign_channel' => 'message_channel',
             '$flow_channel' => 'message_channel',
+            'List' => 'list_id',
         ];
 
         $mappedDimKeys = [];
@@ -579,6 +1028,88 @@ class KlaviyoConvert
             'date_field' => 'date',
             'metrics' => $measurementToMetricMap,
             'dimensions' => $dimensionKeys,
+            'context' => [
+                'channeledAccountPlatformId' => $accountId,
+            ],
+        ]);
+    }
+
+    /**
+     * Converts a 2-dimension POST /api/metric-aggregates response where the second dimension
+     * splits a single counter into distinct canonical metrics (e.g. Apple Privacy Open -> opens_proxy/opens_standard,
+     * Bounce Type -> bounces_hard/bounces_soft) without double-counting the parent total.
+     *
+     * @param array<string, mixed> $response
+     * @param array<string, string> $splitValueToMetricMap Lowercased dimension value -> canonical metric name
+     */
+    public static function splitMetricAggregates(
+        array $response,
+        string $accountId,
+        string $primaryDimKey,
+        array $splitValueToMetricMap,
+        string $measurementKey = 'count',
+    ): ArrayCollection {
+        $attributes = is_array($response['data']['attributes'] ?? null)
+            ? $response['data']['attributes']
+            : $response;
+
+        $dates = is_array($attributes['dates'] ?? null) ? $attributes['dates'] : [];
+        $seriesList = is_array($attributes['data'] ?? null) ? $attributes['data'] : [];
+
+        if ($dates === [] || $seriesList === [] || $splitValueToMetricMap === []) {
+            return new ArrayCollection();
+        }
+
+        $rowsByKey = [];
+        $usedMetrics = [];
+
+        foreach ($seriesList as $series) {
+            $rawDims = is_array($series['dimensions'] ?? null) ? array_values($series['dimensions']) : [];
+            $primaryVal = (string) ($rawDims[0] ?? '');
+            $splitVal = strtolower(trim((string) ($rawDims[1] ?? '')));
+            $targetMetric = $splitValueToMetricMap[$splitVal] ?? null;
+            if ($targetMetric === null) {
+                continue;
+            }
+
+            $values = $series['measurements'][$measurementKey] ?? null;
+            if (!is_array($values)) {
+                continue;
+            }
+
+            foreach ($dates as $dateIdx => $dateStr) {
+                if (!array_key_exists($dateIdx, $values) || $values[$dateIdx] === null) {
+                    continue;
+                }
+                $date = substr((string) $dateStr, 0, 10);
+                $rowKey = $date . '|' . $primaryVal;
+                if (!isset($rowsByKey[$rowKey])) {
+                    $rowsByKey[$rowKey] = [
+                        'date' => $date,
+                        'account_id' => $accountId,
+                    ];
+                    if ($primaryVal !== '') {
+                        $rowsByKey[$rowKey][$primaryDimKey] = $primaryVal;
+                    }
+                }
+                $rowsByKey[$rowKey][$targetMetric] = ($rowsByKey[$rowKey][$targetMetric] ?? 0.0)
+                    + (is_numeric($values[$dateIdx]) ? (float) $values[$dateIdx] : 0.0);
+                $usedMetrics[$targetMetric] = $targetMetric;
+            }
+        }
+
+        if ($rowsByKey === [] || $usedMetrics === []) {
+            return new ArrayCollection();
+        }
+
+        return UniversalMetricConverter::convert(array_values($rowsByKey), [
+            'channel' => 'klaviyo',
+            'period' => 'daily',
+            'platform_id_field' => 'account_id',
+            'fallback_platform_id' => $accountId,
+            'date_field' => 'date',
+            'metrics' => $usedMetrics,
+            'dimensions' => [$primaryDimKey],
             'context' => [
                 'channeledAccountPlatformId' => $accountId,
             ],

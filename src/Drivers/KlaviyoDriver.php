@@ -98,10 +98,81 @@ class KlaviyoDriver implements
             'map' => ['count' => 'sms_clicks'],
             'by' => [['$message']],
         ],
+        'Failed to Deliver SMS' => [
+            'measurements' => [AggregatedMeasurement::count],
+            'map' => ['count' => 'sms_failed'],
+            'by' => [['$message']],
+        ],
+        'Unsubscribed from SMS' => [
+            'measurements' => [AggregatedMeasurement::count],
+            'map' => ['count' => 'sms_unsubscribes'],
+            'by' => [['$message']],
+        ],
+        'Subscribed to List' => [
+            'measurements' => [AggregatedMeasurement::count],
+            'map' => ['count' => 'list_subscribes'],
+            'by' => [['List']],
+        ],
+        'Unsubscribed from List' => [
+            'measurements' => [AggregatedMeasurement::count],
+            'map' => ['count' => 'list_unsubscribes'],
+            'by' => [['List']],
+        ],
         'Placed Order' => [
             'measurements' => [AggregatedMeasurement::count, AggregatedMeasurement::sum_value],
             'map' => ['count' => 'orders', 'sum_value' => 'revenue'],
             'by' => [['$attributed_message'], ['$attributed_flow']],
+            'currency' => true,
+        ],
+        'Started Checkout' => [
+            'measurements' => [AggregatedMeasurement::count, AggregatedMeasurement::sum_value],
+            'map' => ['count' => 'checkouts_started', 'sum_value' => 'checkout_value'],
+            'by' => [['$attributed_message'], ['$attributed_flow']],
+            'currency' => true,
+        ],
+        'Added to Cart' => [
+            'measurements' => [AggregatedMeasurement::count, AggregatedMeasurement::sum_value],
+            'map' => ['count' => 'add_to_carts', 'sum_value' => 'cart_value'],
+            'by' => [['$attributed_message'], ['$attributed_flow']],
+            'currency' => true,
+        ],
+        'Refunded Order' => [
+            'measurements' => [AggregatedMeasurement::count, AggregatedMeasurement::sum_value],
+            'map' => ['count' => 'refunds', 'sum_value' => 'refund_amount'],
+            'by' => [['$attributed_message'], ['$attributed_flow']],
+            'currency' => true,
+        ],
+        'Cancelled Order' => [
+            'measurements' => [AggregatedMeasurement::count, AggregatedMeasurement::sum_value],
+            'map' => ['count' => 'cancellations', 'sum_value' => 'cancelled_amount'],
+            'by' => [['$attributed_message'], ['$attributed_flow']],
+            'currency' => true,
+        ],
+    ];
+
+    /**
+     * Secondary breakdown passes splitting opens (human vs Apple MPP proxy) and bounces (hard vs soft).
+     *
+     * @var array<string, array{by: array<int, string>, primary_dim: string, split_map: array<string, string>}>
+     */
+    private const SPLIT_AGGREGATE_SPECS = [
+        'Opened Email' => [
+            'by' => ['$message', 'Apple Privacy Open'],
+            'primary_dim' => 'message_id',
+            'split_map' => [
+                'true' => 'opens_proxy',
+                '1' => 'opens_proxy',
+                'false' => 'opens_standard',
+                '0' => 'opens_standard',
+            ],
+        ],
+        'Bounced Email' => [
+            'by' => ['$message', 'Bounce Type'],
+            'primary_dim' => 'message_id',
+            'split_map' => [
+                'hard' => 'bounces_hard',
+                'soft' => 'bounces_soft',
+            ],
         ],
     ];
 
@@ -238,11 +309,32 @@ class KlaviyoDriver implements
         return [
             'sends' => ['sends'],
             'opens' => ['opens_total'],
+            'opens_unique' => ['opens_unique'],
+            'opens_standard' => ['opens_standard'],
+            'opens_proxy' => ['opens_proxy'],
             'clicks' => ['clicks_total'],
+            'clicks_unique' => ['clicks_unique'],
             'bounces' => ['bounces_total'],
+            'bounces_hard' => ['bounces_hard'],
+            'bounces_soft' => ['bounces_soft'],
             'unsubscribes' => ['unsubscribes'],
+            'spam_complaints' => ['spam_complaints'],
+            'sms_sends' => ['sms_sends'],
+            'sms_clicks' => ['sms_clicks'],
+            'sms_failed' => ['sms_failed'],
+            'sms_unsubscribes' => ['sms_unsubscribes'],
+            'list_subscribes' => ['list_subscribes'],
+            'list_unsubscribes' => ['list_unsubscribes'],
             'orders' => ['orders'],
             'revenue' => ['revenue'],
+            'checkouts_started' => ['checkouts_started'],
+            'checkout_value' => ['checkout_value'],
+            'add_to_carts' => ['add_to_carts'],
+            'cart_value' => ['cart_value'],
+            'refunds' => ['refunds'],
+            'refund_amount' => ['refund_amount'],
+            'cancellations' => ['cancellations'],
+            'cancelled_amount' => ['cancelled_amount'],
         ];
     }
 
@@ -259,6 +351,78 @@ class KlaviyoDriver implements
                 'attribution' => [
                     'identity_field' => 'identity_hash',
                     'timestamp_field' => 'timestamp',
+                ],
+            ],
+            'started_checkout_events' => [
+                'source_entity' => 'channeled_events',
+                'scope_field' => 'campaign_id',
+                'metrics' => [
+                    'checkouts_started' => ['condition' => ['action' => 'started_checkout'], 'reducer' => 'count'],
+                    'checkout_value' => ['condition' => ['action' => 'started_checkout'], 'field' => 'revenue', 'reducer' => 'sum'],
+                ],
+                'attribution' => [
+                    'identity_field' => 'identity_hash',
+                    'timestamp_field' => 'timestamp',
+                ],
+            ],
+            'added_to_cart_events' => [
+                'source_entity' => 'channeled_events',
+                'scope_field' => 'campaign_id',
+                'metrics' => [
+                    'add_to_carts' => ['condition' => ['action' => 'added_to_cart'], 'reducer' => 'count'],
+                    'cart_value' => ['condition' => ['action' => 'added_to_cart'], 'field' => 'revenue', 'reducer' => 'sum'],
+                ],
+                'attribution' => [
+                    'identity_field' => 'identity_hash',
+                    'timestamp_field' => 'timestamp',
+                ],
+            ],
+            'refunded_order_events' => [
+                'source_entity' => 'channeled_events',
+                'scope_field' => 'campaign_id',
+                'metrics' => [
+                    'refunds' => ['condition' => ['action' => 'refunded_order'], 'reducer' => 'count'],
+                    'refund_amount' => ['condition' => ['action' => 'refunded_order'], 'field' => 'revenue', 'reducer' => 'sum'],
+                ],
+                'attribution' => [
+                    'identity_field' => 'identity_hash',
+                    'timestamp_field' => 'timestamp',
+                ],
+            ],
+            'cancelled_order_events' => [
+                'source_entity' => 'channeled_events',
+                'scope_field' => 'campaign_id',
+                'metrics' => [
+                    'cancellations' => ['condition' => ['action' => 'cancelled_order'], 'reducer' => 'count'],
+                    'cancelled_amount' => ['condition' => ['action' => 'cancelled_order'], 'field' => 'revenue', 'reducer' => 'sum'],
+                ],
+                'attribution' => [
+                    'identity_field' => 'identity_hash',
+                    'timestamp_field' => 'timestamp',
+                ],
+            ],
+            'store_conversions' => [
+                'source_entity' => 'channeled_orders',
+                'scope_field' => 'store_id',
+                'identity_dimensions' => ['store_id' => 'store_platform_id', 'currency' => 'currency'],
+                'identity_dimension_rules' => ['currency' => ['uppercase' => true, 'pattern' => '/^[A-Z]{3}$/D']],
+                'account_platform_id_field' => 'account_id',
+                'require_source_date' => true,
+                'record_identity_field' => '_order_platform_id',
+                'refresh_all_source_dates' => true,
+                'required_fields' => ['total_amount'],
+                'account_relationship' => [
+                    'table' => 'channeled_stores',
+                    'foreign_key' => 'channeled_store_id',
+                    'account_column' => 'channeled_account_id',
+                ],
+                'metrics' => [
+                    'orders_count' => ['field' => 'platform_id', 'reducer' => 'count_distinct'],
+                    'revenue' => ['field' => 'total_amount', 'reducer' => 'sum'],
+                ],
+                'attribution' => [
+                    'identity_field' => 'identity_hash',
+                    'timestamp_field' => 'created_at',
                 ],
             ],
         ];
@@ -572,13 +736,19 @@ class KlaviyoDriver implements
 
             $api = $this->getApi(['account_id' => $accountId]);
 
-            // 1. Account entity
+            // 1. Account & synthetic Store entity (enables cross-channel store/order/product reconciliation)
             $accountsResp = $api->getAccounts();
             $accountData = is_array($accountsResp['data'] ?? null) ? $accountsResp['data'] : [];
-            $remoteAccountId = (string) ($accountData[0]['id'] ?? $accountId);
+            $firstAccount = is_array($accountData[0] ?? null) ? $accountData[0] : [];
+            $remoteAccountId = (string) ($firstAccount['id'] ?? $accountId);
+            $storePlatformId = KlaviyoConvert::storePlatformId($remoteAccountId);
             $accountCollection = KlaviyoConvert::accounts($accountData, $remoteAccountId);
             if ($accountCollection->count() > 0) {
                 ($this->dataProcessor)($accountCollection, 'account');
+            }
+            $storeCollection = KlaviyoConvert::store($firstAccount, $remoteAccountId);
+            if ($storeCollection->count() > 0) {
+                ($this->dataProcessor)($storeCollection, 'store');
             }
 
             // 2. Omnichannel Campaigns + Campaign Messages (rev 2026-10-15 omits messages.channel filter)
@@ -683,11 +853,32 @@ class KlaviyoDriver implements
                 shouldContinue: $shouldContinue,
             );
 
-            // 5. Catalog (synced by default, mirroring Mailchimp commerce module)
+            // 5. Catalog (collect variants first so they nest onto products for ProductProcessor persistence)
             $this->assertShouldContinue($shouldContinue);
+            $variantsByItem = [];
+            $api->getAllCatalogVariantsAndProcess(
+                callback: function (array $variants) use (&$variantsByItem): void {
+                    foreach ($variants as $variant) {
+                        $parentItemId = (string) ($variant['relationships']['item']['data']['id'] ?? '');
+                        if ($parentItemId !== '') {
+                            $variantsByItem[$parentItemId][] = $variant;
+                        }
+                    }
+                },
+                shouldContinue: $shouldContinue,
+            );
+
+            $this->assertShouldContinue($shouldContinue);
+            $catalogDomains = [];
             $api->getAllCatalogItemsAndProcess(
-                callback: function (array $items) use ($remoteAccountId): void {
-                    $collection = KlaviyoConvert::products($items, $remoteAccountId);
+                callback: function (array $items) use ($remoteAccountId, $storePlatformId, $variantsByItem, &$catalogDomains): void {
+                    foreach ($items as $item) {
+                        $host = KlaviyoConvert::extractHost(isset($item['attributes']['url']) ? (string) $item['attributes']['url'] : null);
+                        if ($host !== null) {
+                            $catalogDomains[$host] = $host;
+                        }
+                    }
+                    $collection = KlaviyoConvert::products($items, $remoteAccountId, $storePlatformId, $variantsByItem);
                     if ($collection->count() > 0) {
                         ($this->dataProcessor)($collection, 'product');
                     }
@@ -695,21 +886,17 @@ class KlaviyoDriver implements
                 shouldContinue: $shouldContinue,
             );
 
-            $this->assertShouldContinue($shouldContinue);
-            $api->getAllCatalogVariantsAndProcess(
-                callback: function (array $variants) use ($remoteAccountId): void {
-                    $collection = KlaviyoConvert::productVariants($variants, $remoteAccountId);
-                    if ($collection->count() > 0) {
-                        ($this->dataProcessor)($collection, 'product_variant');
-                    }
-                },
-                shouldContinue: $shouldContinue,
-            );
+            if ($catalogDomains !== []) {
+                $enrichedStore = KlaviyoConvert::store($firstAccount, $remoteAccountId, null, array_values($catalogDomains));
+                if ($enrichedStore->count() > 0) {
+                    ($this->dataProcessor)($enrichedStore, 'store');
+                }
+            }
 
             $this->assertShouldContinue($shouldContinue);
             $api->getAllCatalogCategoriesAndProcess(
-                callback: function (array $categories) use ($remoteAccountId): void {
-                    $collection = KlaviyoConvert::productCategories($categories, $remoteAccountId);
+                callback: function (array $categories) use ($remoteAccountId, $storePlatformId): void {
+                    $collection = KlaviyoConvert::productCategories($categories, $remoteAccountId, $storePlatformId);
                     if ($collection->count() > 0) {
                         ($this->dataProcessor)($collection, 'product_category');
                     }
@@ -717,11 +904,11 @@ class KlaviyoDriver implements
                 shouldContinue: $shouldContinue,
             );
 
-            // 6. Profiles -> ChanneledCustomer (with identity_hash)
+            // 6. Profiles -> ChanneledCustomer (with identity_hash & store link)
             $this->assertShouldContinue($shouldContinue);
             $api->getAllProfilesAndProcess(
-                callback: function (array $profiles) use ($remoteAccountId): void {
-                    $collection = KlaviyoConvert::customers($profiles, $remoteAccountId);
+                callback: function (array $profiles) use ($remoteAccountId, $storePlatformId): void {
+                    $collection = KlaviyoConvert::customers($profiles, $remoteAccountId, $storePlatformId);
                     if ($collection->count() > 0) {
                         ($this->dataProcessor)($collection, 'customer');
                     }
@@ -788,7 +975,10 @@ class KlaviyoDriver implements
                 ? (string) $firstAccount['attributes']['preferred_currency']
                 : null;
 
-            $metricIds = $api->resolveMetricIds(array_keys(self::METRIC_AGGREGATE_SPECS), $preferredIntegration);
+            $metricIds = $api->resolveMetricIds(
+                array_keys(self::METRIC_AGGREGATE_SPECS),
+                $preferredIntegration
+            );
 
             // Track A: Daily Metric Aggregates (chunked <= 365 days)
             foreach ($chunks as [$chunkStart, $chunkEnd]) {
@@ -804,6 +994,7 @@ class KlaviyoDriver implements
                         continue;
                     }
 
+                    $useCurrency = !empty($spec['currency']);
                     foreach ($spec['by'] as $groupBy) {
                         $this->assertShouldContinue($shouldContinue);
                         $api->getAllMetricAggregatesAndProcess(
@@ -811,13 +1002,13 @@ class KlaviyoDriver implements
                             measurements: $spec['measurements'],
                             interval: Interval::day,
                             filter: $dateFilters,
-                            callback: function (array $page) use ($remoteAccountId, $spec, $groupBy, $currency, $metricName): void {
+                            callback: function (array $page) use ($remoteAccountId, $spec, $groupBy, $currency, $useCurrency): void {
                                 $collection = KlaviyoConvert::metricAggregates(
                                     response: $page,
                                     accountId: $remoteAccountId,
                                     measurementToMetricMap: $spec['map'],
                                     groupBy: $groupBy,
-                                    currency: $metricName === 'Placed Order' ? $currency : null,
+                                    currency: $useCurrency ? $currency : null,
                                 );
                                 if ($collection->count() > 0) {
                                     ($this->dataProcessor)($collection, 'metric');
@@ -828,24 +1019,148 @@ class KlaviyoDriver implements
                             shouldContinue: $shouldContinue,
                         );
                     }
+
+                    // Secondary split breakdown passes (Apple MPP proxy opens, hard/soft bounces)
+                    if (isset(self::SPLIT_AGGREGATE_SPECS[$metricName])) {
+                        $splitSpec = self::SPLIT_AGGREGATE_SPECS[$metricName];
+                        $this->assertShouldContinue($shouldContinue);
+                        try {
+                            $api->getAllMetricAggregatesAndProcess(
+                                metricId: $metricId,
+                                measurements: [AggregatedMeasurement::count],
+                                interval: Interval::day,
+                                filter: $dateFilters,
+                                callback: function (array $page) use ($remoteAccountId, $splitSpec): void {
+                                    $collection = KlaviyoConvert::splitMetricAggregates(
+                                        response: $page,
+                                        accountId: $remoteAccountId,
+                                        primaryDimKey: $splitSpec['primary_dim'],
+                                        splitValueToMetricMap: $splitSpec['split_map'],
+                                    );
+                                    if ($collection->count() > 0) {
+                                        ($this->dataProcessor)($collection, 'metric');
+                                    }
+                                },
+                                by: $splitSpec['by'],
+                                timezone: $timezone,
+                                shouldContinue: $shouldContinue,
+                            );
+                        } catch (\Throwable $e) {
+                            $this->logger?->warning("Skipping Klaviyo {$metricName} split breakdown: " . $e->getMessage());
+                        }
+                    }
                 }
             }
 
-            // Track B: Atomic Placed Order events (for identity bridge & commerce matching)
+            // Track B: Atomic Placed Order events -> ChanneledEvent + ChanneledOrder (reconciled via CommerceProcessor)
             $placedOrderMetricId = $metricIds['Placed Order'] ?? null;
             if ($placedOrderMetricId !== null && $placedOrderMetricId !== '') {
                 $this->assertShouldContinue($shouldContinue);
+                $storePlatformId = KlaviyoConvert::storePlatformId($remoteAccountId);
+                $eventDomains = [];
                 $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
                 $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
                 $api->getAllEventsAndProcess(
-                    callback: function (array $events, array $included) use ($remoteAccountId): void {
+                    callback: function (array $events, array $included) use ($remoteAccountId, $storePlatformId, $currency, $firstAccount, &$eventDomains): void {
+                        foreach ($events as $ev) {
+                            $props = is_array($ev['attributes']['event_properties'] ?? null) ? $ev['attributes']['event_properties'] : [];
+                            $extra = is_array($props['$extra'] ?? null) ? $props['$extra'] : [];
+                            $candidates = [
+                                $extra['order_status_url'] ?? null,
+                                $extra['landing_site'] ?? null,
+                                $props['Website'] ?? null,
+                                $props['Items'][0]['ProductURL'] ?? null,
+                            ];
+                            foreach ($candidates as $urlCandidate) {
+                                $host = KlaviyoConvert::extractHost(is_string($urlCandidate) ? $urlCandidate : null);
+                                if ($host !== null) {
+                                    $eventDomains[$host] = $host;
+                                }
+                            }
+                        }
+
+                        if ($eventDomains !== []) {
+                            $storeColl = KlaviyoConvert::store($firstAccount, $remoteAccountId, null, array_values($eventDomains));
+                            if ($storeColl->count() > 0) {
+                                ($this->dataProcessor)($storeColl, 'store');
+                            }
+                        }
+
                         $collection = KlaviyoConvert::events($events, $included, $remoteAccountId, 'placed_order');
                         if ($collection->count() > 0) {
                             ($this->dataProcessor)($collection, 'event');
                         }
+
+                        $priceRuleCollection = KlaviyoConvert::priceRulesFromEvents($events, $remoteAccountId, $storePlatformId);
+                        if ($priceRuleCollection->count() > 0) {
+                            ($this->dataProcessor)($priceRuleCollection, 'price_rule');
+                        }
+
+                        $orderCollection = KlaviyoConvert::ordersFromEvents($events, $included, $remoteAccountId, $storePlatformId, $currency);
+                        if ($orderCollection->count() > 0) {
+                            ($this->dataProcessor)($orderCollection, 'order');
+                        }
                     },
                     filter: [
                         KlaviyoFilter::equals('metric_id', $placedOrderMetricId),
+                        KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
+                        KlaviyoFilter::lessThan('datetime', $endUtc),
+                    ],
+                    include: ['profile'],
+                    shouldContinue: $shouldContinue,
+                );
+            }
+
+            // Track B2: Started Checkout / Added to Cart events -> ChanneledEvent + ChanneledCart
+            foreach (['Started Checkout' => 'started_checkout', 'Added to Cart' => 'added_to_cart'] as $cartMetricName => $eventKey) {
+                $cartMetricId = $metricIds[$cartMetricName] ?? null;
+                if ($cartMetricId === null || $cartMetricId === '') {
+                    continue;
+                }
+                $this->assertShouldContinue($shouldContinue);
+                $storePlatformId = KlaviyoConvert::storePlatformId($remoteAccountId);
+                $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
+                $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
+                $api->getAllEventsAndProcess(
+                    callback: function (array $events, array $included) use ($remoteAccountId, $storePlatformId, $currency, $eventKey): void {
+                        $eventCollection = KlaviyoConvert::events($events, $included, $remoteAccountId, $eventKey);
+                        if ($eventCollection->count() > 0) {
+                            ($this->dataProcessor)($eventCollection, 'event');
+                        }
+
+                        $cartCollection = KlaviyoConvert::cartsFromEvents($events, $included, $remoteAccountId, $storePlatformId, $currency);
+                        if ($cartCollection->count() > 0) {
+                            ($this->dataProcessor)($cartCollection, 'cart');
+                        }
+                    },
+                    filter: [
+                        KlaviyoFilter::equals('metric_id', $cartMetricId),
+                        KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
+                        KlaviyoFilter::lessThan('datetime', $endUtc),
+                    ],
+                    include: ['profile'],
+                    shouldContinue: $shouldContinue,
+                );
+            }
+
+            // Track B3: Refunded Order / Cancelled Order atomic events -> ChanneledEvent
+            foreach (['Refunded Order' => 'refunded_order', 'Cancelled Order' => 'cancelled_order'] as $adjMetricName => $eventKey) {
+                $adjMetricId = $metricIds[$adjMetricName] ?? null;
+                if ($adjMetricId === null || $adjMetricId === '') {
+                    continue;
+                }
+                $this->assertShouldContinue($shouldContinue);
+                $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
+                $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
+                $api->getAllEventsAndProcess(
+                    callback: function (array $events, array $included) use ($remoteAccountId, $eventKey): void {
+                        $eventCollection = KlaviyoConvert::events($events, $included, $remoteAccountId, $eventKey);
+                        if ($eventCollection->count() > 0) {
+                            ($this->dataProcessor)($eventCollection, 'event');
+                        }
+                    },
+                    filter: [
+                        KlaviyoFilter::equals('metric_id', $adjMetricId),
                         KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
                         KlaviyoFilter::lessThan('datetime', $endUtc),
                     ],
