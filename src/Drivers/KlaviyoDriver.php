@@ -561,7 +561,12 @@ class KlaviyoDriver implements
 
         foreach ($accounts as $accountId => $accountDescriptor) {
             $this->assertShouldContinue($shouldContinue);
-            if (empty($accountDescriptor['is_valid']) || !$this->accountEnabled((string) $accountId, $config)) {
+            $remoteHint = is_array($accountDescriptor) ? (string) ($accountDescriptor['remote_account_id'] ?? '') : '';
+            if (
+                empty($accountDescriptor['is_valid'])
+                || !$this->matchesTargetAccount((string) $accountId, $remoteHint, $config)
+                || !$this->accountEnabled((string) $accountId, $config, $remoteHint)
+            ) {
                 continue;
             }
 
@@ -765,7 +770,12 @@ class KlaviyoDriver implements
 
         foreach ($accounts as $accountId => $accountDescriptor) {
             $this->assertShouldContinue($shouldContinue);
-            if (empty($accountDescriptor['is_valid']) || !$this->accountEnabled((string) $accountId, $config)) {
+            $remoteHint = is_array($accountDescriptor) ? (string) ($accountDescriptor['remote_account_id'] ?? '') : '';
+            if (
+                empty($accountDescriptor['is_valid'])
+                || !$this->matchesTargetAccount((string) $accountId, $remoteHint, $config)
+                || !$this->accountEnabled((string) $accountId, $config, $remoteHint)
+            ) {
                 continue;
             }
 
@@ -991,11 +1001,46 @@ class KlaviyoDriver implements
         return $this->authProvider;
     }
 
-    private function accountEnabled(string $accountId, array $config): bool
+    private function normalizeAccountIdentifier(string $id): string
+    {
+        $trimmed = trim($id);
+
+        return str_starts_with($trimmed, 'kv_') ? substr($trimmed, 3) : $trimmed;
+    }
+
+    private function matchesTargetAccount(string $accountId, string $remoteAccountId, array $config): bool
+    {
+        $target = trim((string) ($config['account_id'] ?? ''));
+        if ($target === '') {
+            return true;
+        }
+
+        $normalizedTarget = $this->normalizeAccountIdentifier($target);
+        $candidates = array_filter([
+            $accountId,
+            $this->normalizeAccountIdentifier($accountId),
+            $remoteAccountId,
+            $remoteAccountId !== '' ? $this->normalizeAccountIdentifier($remoteAccountId) : '',
+        ]);
+
+        return in_array($target, $candidates, true) || in_array($normalizedTarget, $candidates, true);
+    }
+
+    private function accountEnabled(string $accountId, array $config, string $remoteAccountId = ''): bool
     {
         $channel = $config['channels']['klaviyo'] ?? $config;
-        if (filter_var($channel['sync_paused_assets'][$accountId] ?? false, FILTER_VALIDATE_BOOLEAN)) {
-            return false;
+        $normalizedId = $this->normalizeAccountIdentifier($accountId);
+        $candidateIds = array_values(array_unique(array_filter([
+            $accountId,
+            $normalizedId,
+            $remoteAccountId,
+            $remoteAccountId !== '' ? $this->normalizeAccountIdentifier($remoteAccountId) : '',
+        ])));
+
+        foreach ($candidateIds as $candidate) {
+            if (filter_var($channel['sync_paused_assets'][$candidate] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                return false;
+            }
         }
 
         if (!array_key_exists('selected_accounts', $channel) || !is_array($channel['selected_accounts'])) {
@@ -1003,9 +1048,27 @@ class KlaviyoDriver implements
         }
 
         foreach ($channel['selected_accounts'] as $selected) {
-            $id = is_array($selected) ? (string) ($selected['id'] ?? $selected['platform_id'] ?? '') : (string) $selected;
-            if ($id === $accountId) {
-                return !is_array($selected) || filter_var($selected['enabled'] ?? true, FILTER_VALIDATE_BOOLEAN);
+            if (is_array($selected)) {
+                $selectedIds = array_filter([
+                    (string) ($selected['id'] ?? ''),
+                    (string) ($selected['platform_id'] ?? ''),
+                    (string) ($selected['account_id'] ?? ''),
+                ]);
+                $matched = false;
+                foreach ($selectedIds as $selId) {
+                    if (in_array($selId, $candidateIds, true) || in_array($this->normalizeAccountIdentifier($selId), $candidateIds, true)) {
+                        $matched = true;
+                        break;
+                    }
+                }
+                if ($matched) {
+                    return filter_var($selected['enabled'] ?? true, FILTER_VALIDATE_BOOLEAN);
+                }
+            } else {
+                $selId = (string) $selected;
+                if (in_array($selId, $candidateIds, true) || in_array($this->normalizeAccountIdentifier($selId), $candidateIds, true)) {
+                    return true;
+                }
             }
         }
 
