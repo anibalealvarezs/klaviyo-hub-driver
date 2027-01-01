@@ -496,7 +496,9 @@ class KlaviyoConvert
 
             $rawLines = is_array($extra['line_items'] ?? null)
                 ? $extra['line_items']
-                : (is_array($props['Items'] ?? null) ? $props['Items'] : []);
+                : (is_array($props['line_items'] ?? null)
+                    ? $props['line_items']
+                    : (is_array($props['Items'] ?? null) ? $props['Items'] : []));
             $scopedLines = [];
             foreach ($rawLines as $line) {
                 if (!is_array($line)) {
@@ -518,6 +520,24 @@ class KlaviyoConvert
                 ];
             }
 
+            // Fallback: single-item top-level properties (ProductID / VariantID / SKU / ProductName)
+            if ($scopedLines === [] && (!empty($props['ProductID']) || !empty($props['SKU']))) {
+                $rawProdId = (string) ($props['ProductID'] ?? '');
+                $rawVarId = (string) ($props['VariantID'] ?? '');
+                $qty = isset($props['Quantity']) && is_numeric($props['Quantity']) ? (int) $props['Quantity'] : 1;
+                $unitPrice = isset($props['ItemPrice']) && is_numeric($props['ItemPrice'])
+                    ? (float) $props['ItemPrice']
+                    : (is_numeric($value) && $qty > 0 ? round((float) $value / $qty, 2) : null);
+                $scopedLines[] = [
+                    'product_id' => $rawProdId !== '' ? self::commerceId($accountId, 'item:' . $rawProdId) : null,
+                    'variant_id' => $rawVarId !== '' ? self::commerceId($accountId, 'variant:' . $rawVarId) : null,
+                    'sku' => isset($props['SKU']) ? (string) $props['SKU'] : null,
+                    'title' => isset($props['ProductName']) ? (string) $props['ProductName'] : null,
+                    'quantity' => $qty,
+                    'price' => $unitPrice,
+                ];
+            }
+
             $discountCodes = [];
             if (!empty($props['Discount Code']) && is_string($props['Discount Code'])) {
                 $discountCodes[] = trim($props['Discount Code']);
@@ -536,22 +556,49 @@ class KlaviyoConvert
                 array_values(array_unique($discountCodes))
             );
 
+            $orderDate = $attrs['datetime'] ?? $attrs['timestamp'] ?? $now;
+            $totalAmount = is_numeric($value) ? round((float) $value, 2) : null;
+            $rawDiscount = $props['Discount Value'] ?? $props['Discount Amount'] ?? $props['total_discounts'] ?? $extra['total_discounts'] ?? null;
+            $discountAmount = is_numeric($rawDiscount) ? round(abs((float) $rawDiscount), 2) : 0.0;
+            $rawSubtotal = $props['Subtotal'] ?? $props['subtotal_price'] ?? $extra['subtotal_price'] ?? null;
+            $subtotalAmount = is_numeric($rawSubtotal)
+                ? round((float) $rawSubtotal, 2)
+                : ($totalAmount !== null ? round($totalAmount + $discountAmount, 2) : null);
+            $resolvedCurrency = is_string($currency) && $currency !== '' ? $currency : null;
+            $financialStatus = is_string($extra['financial_status'] ?? null)
+                ? strtolower(trim($extra['financial_status']))
+                : (is_string($props['financial_status'] ?? null)
+                    ? strtolower(trim($props['financial_status']))
+                    : 'paid');
+
             $rows[] = array_merge($event, [
                 '_order_platform_id' => self::commerceId($accountId, 'order:' . $sourceOrderId),
-                '_date' => $attrs['datetime'] ?? $attrs['timestamp'] ?? $now,
+                '_date' => $orderDate,
                 'source_order_id' => $sourceOrderId,
                 'store_platform_id' => $resolvedStoreId,
                 'account_id' => $accountId,
                 'promos' => $promos,
+                'total_amount' => $totalAmount,
+                'order_total' => $totalAmount,
+                'subtotal_amount' => $subtotalAmount,
+                'discounts_amount' => $discountAmount,
+                'total_discounts' => $discountAmount,
+                'currency' => $resolvedCurrency,
+                'currency_code' => $resolvedCurrency,
+                'financial_status' => $financialStatus,
+                'status' => $financialStatus,
+                'processed_at_foreign' => $orderDate,
+                'updated_at_foreign' => $orderDate,
+                'lines' => $scopedLines,
                 '_customer' => ($profileId !== '' || $email !== '') ? (object) [
                     'id' => $profileId !== '' ? $profileId : null,
                     'email' => $email !== '' ? $email : null,
                 ] : null,
                 '_lines' => $scopedLines,
                 '_discount_codes' => array_values(array_unique($discountCodes)),
-                '_total_amount' => is_numeric($value) ? (float) $value : null,
-                '_currency' => is_string($currency) && $currency !== '' ? $currency : null,
-                '_financial_status' => is_string($extra['financial_status'] ?? null) ? $extra['financial_status'] : null,
+                '_total_amount' => $totalAmount,
+                '_currency' => $resolvedCurrency,
+                '_financial_status' => $financialStatus,
                 '_campaign_id' => $props['$attributed_message'] ?? $props['$attributed_flow'] ?? null,
                 '_identity_hash' => $identityHash,
             ]);
@@ -766,6 +813,9 @@ class KlaviyoConvert
                 }
                 $vAttrs = is_array($variant['attributes'] ?? null) ? $variant['attributes'] : [];
                 $vExternalId = (string) ($vAttrs['external_id'] ?? $vSourceId);
+                $vStatus = array_key_exists('published', $vAttrs)
+                    ? ($vAttrs['published'] ? 'active' : 'draft')
+                    : 'active';
                 $nestedVariants[] = (object) [
                     'platformId' => self::commerceId($accountId, 'variant:' . $vExternalId),
                     'sku' => (string) ($vAttrs['sku'] ?? $vExternalId),
@@ -775,11 +825,16 @@ class KlaviyoConvert
                         'store_platform_id' => $resolvedStoreId,
                         'account_id' => $accountId,
                         'title' => (string) ($vAttrs['title'] ?? $vSourceId),
+                        'name' => (string) ($vAttrs['title'] ?? $vSourceId),
                         'sku' => (string) ($vAttrs['sku'] ?? $vExternalId),
+                        'status' => $vStatus,
                         'price' => isset($vAttrs['price']) && is_numeric($vAttrs['price']) ? (float) $vAttrs['price'] : null,
                         'inventory_quantity' => isset($vAttrs['inventory_quantity']) && is_numeric($vAttrs['inventory_quantity'])
                             ? (int) $vAttrs['inventory_quantity']
                             : null,
+                        'url' => $vAttrs['url'] ?? null,
+                        'image_url' => !empty($vAttrs['image_full_url']) ? $vAttrs['image_full_url'] : null,
+                        'updated_at_foreign' => $vAttrs['updated'] ?? $vAttrs['created'] ?? null,
                     ]),
                 ];
             }
@@ -806,19 +861,38 @@ class KlaviyoConvert
             }
 
             $vendor = $customMeta['vendor'] ?? $customMeta['brand'] ?? $attrs['vendor'] ?? null;
+            $resolvedVendor = is_string($vendor) && trim($vendor) !== '' ? trim($vendor) : null;
+            $productTitle = (string) ($attrs['title'] ?? $sourceId);
+            $productPrice = isset($attrs['price']) && is_numeric($attrs['price']) ? (float) $attrs['price'] : null;
+            $productStatus = array_key_exists('published', $attrs)
+                ? ($attrs['published'] ? 'active' : 'draft')
+                : 'active';
+            $productImageUrl = !empty($attrs['image_full_url']) ? (string) $attrs['image_full_url'] : null;
+            $primarySku = $nestedVariants[0]->sku ?? $externalId;
 
             $rows[] = array_merge($item, [
                 '_commerce_id' => self::commerceId($accountId, 'item:' . $externalId),
                 '_source_id' => $externalId,
                 'source_id' => $externalId,
+                'source_product_id' => $externalId,
                 'store_platform_id' => $resolvedStoreId,
+                'account_id' => $accountId,
+                'title' => $productTitle,
+                'name' => $productTitle,
+                'sku' => $primarySku,
+                'price' => $productPrice,
+                'status' => $productStatus,
+                'url' => $attrs['url'] ?? null,
+                'image_url' => $productImageUrl,
+                'vendor' => $resolvedVendor,
+                'updated_at_foreign' => $attrs['updated'] ?? $attrs['created'] ?? null,
                 '_date' => $attrs['created'] ?? $attrs['updated'] ?? $now,
-                '_title' => (string) ($attrs['title'] ?? $sourceId),
-                '_sku' => $externalId,
-                '_price' => isset($attrs['price']) && is_numeric($attrs['price']) ? (float) $attrs['price'] : null,
+                '_title' => $productTitle,
+                '_sku' => $primarySku,
+                '_price' => $productPrice,
                 '_url' => $attrs['url'] ?? null,
-                '_image_url' => $attrs['image_full_url'] ?? null,
-                '_vendor' => is_string($vendor) && trim($vendor) !== '' ? trim($vendor) : null,
+                '_image_url' => $productImageUrl,
+                '_vendor' => $resolvedVendor,
                 '_variants' => $nestedVariants,
                 '_categories' => $nestedCategories,
             ]);

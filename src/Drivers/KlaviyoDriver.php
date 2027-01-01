@@ -855,15 +855,20 @@ class KlaviyoDriver implements
                 shouldContinue: $shouldContinue,
             );
 
-            // 5. Catalog (collect variants first so they nest onto products for ProductProcessor persistence)
+            // 5. Catalog (collect variants via include=item AND catalog-items?include=variants so variants always link)
             $this->assertShouldContinue($shouldContinue);
             $variantsByItem = [];
+            $variantsById = [];
             $api->getAllCatalogVariantsAndProcess(
-                callback: function (array $variants) use (&$variantsByItem): void {
+                callback: function (array $variants) use (&$variantsByItem, &$variantsById): void {
                     foreach ($variants as $variant) {
+                        $varId = (string) ($variant['id'] ?? '');
+                        if ($varId !== '') {
+                            $variantsById[$varId] = $variant;
+                        }
                         $parentItemId = (string) ($variant['relationships']['item']['data']['id'] ?? '');
                         if ($parentItemId !== '') {
-                            $variantsByItem[$parentItemId][] = $variant;
+                            $variantsByItem[$parentItemId][$varId !== '' ? $varId : count($variantsByItem[$parentItemId] ?? [])] = $variant;
                         }
                     }
                 },
@@ -872,21 +877,51 @@ class KlaviyoDriver implements
 
             $this->assertShouldContinue($shouldContinue);
             $catalogDomains = [];
-            $api->getAllCatalogItemsAndProcess(
-                callback: function (array $items) use ($remoteAccountId, $storePlatformId, $variantsByItem, &$catalogDomains): void {
-                    foreach ($items as $item) {
-                        $host = KlaviyoConvert::extractHost(isset($item['attributes']['url']) ? (string) $item['attributes']['url'] : null);
-                        if ($host !== null) {
-                            $catalogDomains[$host] = $host;
+            $itemCallback = function (array $items, array $included = []) use ($remoteAccountId, $storePlatformId, &$variantsByItem, &$variantsById, &$catalogDomains): void {
+                foreach ($included as $inc) {
+                    if (($inc['type'] ?? '') === 'catalog-variant' && !empty($inc['id'])) {
+                        $variantsById[(string) $inc['id']] = $inc;
+                    }
+                }
+                foreach ($items as $item) {
+                    $itemId = (string) ($item['id'] ?? '');
+                    $host = KlaviyoConvert::extractHost(isset($item['attributes']['url']) ? (string) $item['attributes']['url'] : null);
+                    if ($host !== null) {
+                        $catalogDomains[$host] = $host;
+                    }
+                    $relVariants = $item['relationships']['variants']['data'] ?? [];
+                    if ($itemId !== '' && is_array($relVariants)) {
+                        foreach ($relVariants as $ref) {
+                            $vId = (string) ($ref['id'] ?? '');
+                            if ($vId !== '' && isset($variantsById[$vId])) {
+                                $variantsByItem[$itemId][$vId] = $variantsById[$vId];
+                            }
                         }
                     }
-                    $collection = KlaviyoConvert::products($items, $remoteAccountId, $storePlatformId, $variantsByItem);
-                    if ($collection->count() > 0) {
-                        ($this->dataProcessor)($collection, 'product');
-                    }
-                },
-                shouldContinue: $shouldContinue,
-            );
+                }
+                $normalizedVariantsByItem = [];
+                foreach ($variantsByItem as $itemId => $vList) {
+                    $normalizedVariantsByItem[$itemId] = array_values($vList);
+                }
+                $collection = KlaviyoConvert::products($items, $remoteAccountId, $storePlatformId, $normalizedVariantsByItem);
+                if ($collection->count() > 0) {
+                    ($this->dataProcessor)($collection, 'product');
+                }
+            };
+
+            $itemRef = new \ReflectionMethod($api, 'getAllCatalogItemsAndProcess');
+            if ($itemRef->getNumberOfParameters() >= 5) {
+                $api->getAllCatalogItemsAndProcess(
+                    callback: $itemCallback,
+                    shouldContinue: $shouldContinue,
+                    include: ['variants'],
+                );
+            } else {
+                $api->getAllCatalogItemsAndProcess(
+                    callback: $itemCallback,
+                    shouldContinue: $shouldContinue,
+                );
+            }
 
             if ($catalogDomains !== []) {
                 $enrichedStore = KlaviyoConvert::store($firstAccount, $remoteAccountId, null, array_values($catalogDomains));
