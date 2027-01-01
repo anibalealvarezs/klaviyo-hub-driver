@@ -181,6 +181,69 @@ final class KlaviyoDriverSyncTest extends TestCase
         ], array_keys($rules));
     }
 
+    public function testSyncMetricsAggregatesAcrossMultiplePlacedOrderIntegrationsWhenUnset(): void
+    {
+        $history = [];
+        $driver = $this->makeDriver([
+            // accounts
+            new Response(200, [], json_encode(['data' => [['id' => 'ACC1', 'attributes' => ['timezone' => 'UTC', 'preferred_currency' => 'USD']]]])),
+            // metrics: two Placed Order metrics (legacy WooCommerce + active API)
+            new Response(200, [], json_encode(['data' => [
+                ['id' => 'M_PO_WOO', 'attributes' => ['name' => 'Placed Order', 'integration' => ['name' => 'WooCommerce', 'key' => 'woocommerce']]],
+                ['id' => 'M_PO_API', 'attributes' => ['name' => 'Placed Order', 'integration' => ['name' => 'API', 'key' => 'api']]],
+            ]])),
+            // Placed Order by $attributed_message: M_PO_WOO (0) + M_PO_API (2 orders, $150)
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-12-20'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [0], 'sum_value' => [0.0]]]]]]])),
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-12-20'], 'data' => [['dimensions' => ['MSG1'], 'measurements' => ['count' => [2], 'sum_value' => [150.0]]]]]]])),
+            // Placed Order by $attributed_flow: M_PO_WOO (1 order, $40) + M_PO_API (2 orders, $110) => summed to 3 / $150
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-12-20'], 'data' => [['dimensions' => ['FLW1'], 'measurements' => ['count' => [1], 'sum_value' => [40.0]]]]]]])),
+            new Response(200, [], json_encode(['data' => ['attributes' => ['dates' => ['2026-12-20'], 'data' => [['dimensions' => ['FLW1'], 'measurements' => ['count' => [2], 'sum_value' => [110.0]]]]]]])),
+            // Track B events for M_PO_WOO (empty) and M_PO_API (1 order event)
+            new Response(200, [], json_encode(['data' => []])),
+            new Response(200, [], json_encode([
+                'data' => [['id' => 'E_API_1', 'attributes' => ['datetime' => '2026-12-20T12:00:00Z', 'event_properties' => ['$value' => 150.0]], 'relationships' => ['profile' => ['data' => ['id' => 'P1', 'type' => 'profile']]]]],
+                'included' => [['type' => 'profile', 'id' => 'P1', 'attributes' => ['email' => 'buyer@apishub-demo.com']]],
+            ])),
+        ], $history);
+
+        $metricsEmitted = [];
+        $ordersEmitted = [];
+        $driver->setDataProcessor(static function ($collection, $entityType) use (&$metricsEmitted, &$ordersEmitted): void {
+            if ($entityType === 'metric') {
+                foreach ($collection->toArray() as $m) {
+                    $metricsEmitted[] = $m;
+                }
+            } elseif ($entityType === 'order') {
+                foreach ($collection->toArray() as $o) {
+                    $ordersEmitted[] = $o;
+                }
+            }
+        });
+
+        $response = $driver->sync(new DateTime('2026-12-01'), new DateTime('2026-12-31'));
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertCount(1, $ordersEmitted);
+
+        $byDim = [];
+        foreach ($metricsEmitted as $m) {
+            $dim = 'unknown';
+            foreach ((array) ($m->dimensions ?? []) as $d) {
+                if (is_array($d) && in_array($d['dimensionKey'] ?? '', ['message_id', 'flow_id'], true)) {
+                    $dim = (string) ($d['dimensionValue'] ?? 'unknown');
+                    break;
+                }
+            }
+            $byDim[$dim][$m->name] = $m->value;
+        }
+
+        // Combined additively rather than overwritten by the zero WooCommerce metric
+        $this->assertSame(2.0, (float) ($byDim['MSG1']['orders'] ?? 0));
+        $this->assertSame(150.0, (float) ($byDim['MSG1']['revenue'] ?? 0));
+        $this->assertSame(3.0, (float) ($byDim['FLW1']['orders'] ?? 0));
+        $this->assertSame(150.0, (float) ($byDim['FLW1']['revenue'] ?? 0));
+    }
+
     public function testSyncAbortsWhenShouldContinueReturnsFalse(): void
     {
         $history = [];

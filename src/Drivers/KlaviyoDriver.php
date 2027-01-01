@@ -975,7 +975,8 @@ class KlaviyoDriver implements
                 ? (string) $firstAccount['attributes']['preferred_currency']
                 : null;
 
-            $metricIds = $api->resolveMetricIds(
+            $metricIdGroups = $this->resolveMetricIdGroups(
+                $api,
                 array_keys(self::METRIC_AGGREGATE_SPECS),
                 $preferredIntegration
             );
@@ -989,22 +990,60 @@ class KlaviyoDriver implements
                 ];
 
                 foreach (self::METRIC_AGGREGATE_SPECS as $metricName => $spec) {
-                    $metricId = $metricIds[$metricName] ?? null;
-                    if ($metricId === null || $metricId === '') {
+                    $resolvedIds = $metricIdGroups[$metricName] ?? [];
+                    if ($resolvedIds === []) {
                         continue;
                     }
 
                     $useCurrency = !empty($spec['currency']);
                     foreach ($spec['by'] as $groupBy) {
                         $this->assertShouldContinue($shouldContinue);
-                        $api->getAllMetricAggregatesAndProcess(
-                            metricId: $metricId,
-                            measurements: $spec['measurements'],
-                            interval: Interval::day,
-                            filter: $dateFilters,
-                            callback: function (array $page) use ($remoteAccountId, $spec, $groupBy, $currency, $useCurrency): void {
+
+                        if (count($resolvedIds) === 1) {
+                            $api->getAllMetricAggregatesAndProcess(
+                                metricId: $resolvedIds[0],
+                                measurements: $spec['measurements'],
+                                interval: Interval::day,
+                                filter: $dateFilters,
+                                callback: function (array $page) use ($remoteAccountId, $spec, $groupBy, $currency, $useCurrency): void {
+                                    $collection = KlaviyoConvert::metricAggregates(
+                                        response: $page,
+                                        accountId: $remoteAccountId,
+                                        measurementToMetricMap: $spec['map'],
+                                        groupBy: $groupBy,
+                                        currency: $useCurrency ? $currency : null,
+                                    );
+                                    if ($collection->count() > 0) {
+                                        ($this->dataProcessor)($collection, 'metric');
+                                    }
+                                },
+                                by: $groupBy,
+                                timezone: $timezone,
+                                shouldContinue: $shouldContinue,
+                            );
+                        } else {
+                            // Multiple integrations share this metric name (e.g. WooCommerce + API):
+                            // sum daily measurements per (date, dimensions) before emitting so rows never overwrite.
+                            $collectedPages = [];
+                            foreach ($resolvedIds as $metricId) {
+                                $this->assertShouldContinue($shouldContinue);
+                                $api->getAllMetricAggregatesAndProcess(
+                                    metricId: $metricId,
+                                    measurements: $spec['measurements'],
+                                    interval: Interval::day,
+                                    filter: $dateFilters,
+                                    callback: static function (array $page) use (&$collectedPages): void {
+                                        $collectedPages[] = $page;
+                                    },
+                                    by: $groupBy,
+                                    timezone: $timezone,
+                                    shouldContinue: $shouldContinue,
+                                );
+                            }
+                            $merged = $this->mergeMetricAggregatePages($collectedPages);
+                            if ($merged !== []) {
                                 $collection = KlaviyoConvert::metricAggregates(
-                                    response: $page,
+                                    response: $merged,
                                     accountId: $remoteAccountId,
                                     measurementToMetricMap: $spec['map'],
                                     groupBy: $groupBy,
@@ -1013,11 +1052,8 @@ class KlaviyoDriver implements
                                 if ($collection->count() > 0) {
                                     ($this->dataProcessor)($collection, 'metric');
                                 }
-                            },
-                            by: $groupBy,
-                            timezone: $timezone,
-                            shouldContinue: $shouldContinue,
-                        );
+                            }
+                        }
                     }
 
                     // Secondary split breakdown passes (Apple MPP proxy opens, hard/soft bounces)
@@ -1026,7 +1062,7 @@ class KlaviyoDriver implements
                         $this->assertShouldContinue($shouldContinue);
                         try {
                             $api->getAllMetricAggregatesAndProcess(
-                                metricId: $metricId,
+                                metricId: $resolvedIds[0],
                                 measurements: [AggregatedMeasurement::count],
                                 interval: Interval::day,
                                 filter: $dateFilters,
@@ -1053,8 +1089,8 @@ class KlaviyoDriver implements
             }
 
             // Track B: Atomic Placed Order events -> ChanneledEvent + ChanneledOrder (reconciled via CommerceProcessor)
-            $placedOrderMetricId = $metricIds['Placed Order'] ?? null;
-            if ($placedOrderMetricId !== null && $placedOrderMetricId !== '') {
+            $placedOrderMetricIds = $metricIdGroups['Placed Order'] ?? [];
+            foreach ($placedOrderMetricIds as $placedOrderMetricId) {
                 $this->assertShouldContinue($shouldContinue);
                 $storePlatformId = KlaviyoConvert::storePlatformId($remoteAccountId);
                 $eventDomains = [];
@@ -1113,60 +1149,56 @@ class KlaviyoDriver implements
 
             // Track B2: Started Checkout / Added to Cart events -> ChanneledEvent + ChanneledCart
             foreach (['Started Checkout' => 'started_checkout', 'Added to Cart' => 'added_to_cart'] as $cartMetricName => $eventKey) {
-                $cartMetricId = $metricIds[$cartMetricName] ?? null;
-                if ($cartMetricId === null || $cartMetricId === '') {
-                    continue;
-                }
-                $this->assertShouldContinue($shouldContinue);
-                $storePlatformId = KlaviyoConvert::storePlatformId($remoteAccountId);
-                $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
-                $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
-                $api->getAllEventsAndProcess(
-                    callback: function (array $events, array $included) use ($remoteAccountId, $storePlatformId, $currency, $eventKey): void {
-                        $eventCollection = KlaviyoConvert::events($events, $included, $remoteAccountId, $eventKey);
-                        if ($eventCollection->count() > 0) {
-                            ($this->dataProcessor)($eventCollection, 'event');
-                        }
+                foreach ($metricIdGroups[$cartMetricName] ?? [] as $cartMetricId) {
+                    $this->assertShouldContinue($shouldContinue);
+                    $storePlatformId = KlaviyoConvert::storePlatformId($remoteAccountId);
+                    $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
+                    $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
+                    $api->getAllEventsAndProcess(
+                        callback: function (array $events, array $included) use ($remoteAccountId, $storePlatformId, $currency, $eventKey): void {
+                            $eventCollection = KlaviyoConvert::events($events, $included, $remoteAccountId, $eventKey);
+                            if ($eventCollection->count() > 0) {
+                                ($this->dataProcessor)($eventCollection, 'event');
+                            }
 
-                        $cartCollection = KlaviyoConvert::cartsFromEvents($events, $included, $remoteAccountId, $storePlatformId, $currency);
-                        if ($cartCollection->count() > 0) {
-                            ($this->dataProcessor)($cartCollection, 'cart');
-                        }
-                    },
-                    filter: [
-                        KlaviyoFilter::equals('metric_id', $cartMetricId),
-                        KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
-                        KlaviyoFilter::lessThan('datetime', $endUtc),
-                    ],
-                    include: ['profile'],
-                    shouldContinue: $shouldContinue,
-                );
+                            $cartCollection = KlaviyoConvert::cartsFromEvents($events, $included, $remoteAccountId, $storePlatformId, $currency);
+                            if ($cartCollection->count() > 0) {
+                                ($this->dataProcessor)($cartCollection, 'cart');
+                            }
+                        },
+                        filter: [
+                            KlaviyoFilter::equals('metric_id', $cartMetricId),
+                            KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
+                            KlaviyoFilter::lessThan('datetime', $endUtc),
+                        ],
+                        include: ['profile'],
+                        shouldContinue: $shouldContinue,
+                    );
+                }
             }
 
             // Track B3: Refunded Order / Cancelled Order atomic events -> ChanneledEvent
             foreach (['Refunded Order' => 'refunded_order', 'Cancelled Order' => 'cancelled_order'] as $adjMetricName => $eventKey) {
-                $adjMetricId = $metricIds[$adjMetricName] ?? null;
-                if ($adjMetricId === null || $adjMetricId === '') {
-                    continue;
+                foreach ($metricIdGroups[$adjMetricName] ?? [] as $adjMetricId) {
+                    $this->assertShouldContinue($shouldContinue);
+                    $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
+                    $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
+                    $api->getAllEventsAndProcess(
+                        callback: function (array $events, array $included) use ($remoteAccountId, $eventKey): void {
+                            $eventCollection = KlaviyoConvert::events($events, $included, $remoteAccountId, $eventKey);
+                            if ($eventCollection->count() > 0) {
+                                ($this->dataProcessor)($eventCollection, 'event');
+                            }
+                        },
+                        filter: [
+                            KlaviyoFilter::equals('metric_id', $adjMetricId),
+                            KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
+                            KlaviyoFilter::lessThan('datetime', $endUtc),
+                        ],
+                        include: ['profile'],
+                        shouldContinue: $shouldContinue,
+                    );
                 }
-                $this->assertShouldContinue($shouldContinue);
-                $startUtc = DateTimeImmutable::createFromInterface($startDate)->setTimezone(new DateTimeZone('UTC'));
-                $endUtc = DateTimeImmutable::createFromInterface($endDate)->setTimezone(new DateTimeZone('UTC'));
-                $api->getAllEventsAndProcess(
-                    callback: function (array $events, array $included) use ($remoteAccountId, $eventKey): void {
-                        $eventCollection = KlaviyoConvert::events($events, $included, $remoteAccountId, $eventKey);
-                        if ($eventCollection->count() > 0) {
-                            ($this->dataProcessor)($eventCollection, 'event');
-                        }
-                    },
-                    filter: [
-                        KlaviyoFilter::equals('metric_id', $adjMetricId),
-                        KlaviyoFilter::greaterOrEqual('datetime', $startUtc),
-                        KlaviyoFilter::lessThan('datetime', $endUtc),
-                    ],
-                    include: ['profile'],
-                    shouldContinue: $shouldContinue,
-                );
             }
         }
 
@@ -1220,10 +1252,10 @@ class KlaviyoDriver implements
         $preferredIntegration = isset($channelConfig['preferred_integration']) && is_string($channelConfig['preferred_integration'])
             ? $channelConfig['preferred_integration']
             : null;
-        $metricIds = $api->resolveMetricIds(['Placed Order'], $preferredIntegration);
-        $conversionMetricId = $metricIds['Placed Order'] ?? null;
+        $metricGroups = $this->resolveMetricIdGroups($api, ['Placed Order'], $preferredIntegration);
+        $conversionMetricIds = $metricGroups['Placed Order'] ?? [];
 
-        if ($conversionMetricId === null || $conversionMetricId === '') {
+        if ($conversionMetricIds === []) {
             return;
         }
 
@@ -1234,49 +1266,207 @@ class KlaviyoDriver implements
             'end' => $now->format('Y-m-d\TH:i:s\Z'),
         ];
 
-        $calls = [
-            ['campaign_values_email', fn (): array => $api->getCampaignValuesReport(
-                self::REPORT_STATISTICS,
-                $timeframe30d,
-                $conversionMetricId,
-                KlaviyoFilter::equals('send_channel', 'email')
-            )],
-            ['campaign_values_sms', fn (): array => $api->getCampaignValuesReport(
-                self::REPORT_STATISTICS,
-                $timeframe30d,
-                $conversionMetricId,
-                KlaviyoFilter::equals('send_channel', 'sms')
-            )],
-            ['flow_values', fn (): array => $api->getFlowValuesReport(
-                self::REPORT_STATISTICS,
-                $timeframe30d,
-                $conversionMetricId
-            )],
-            ['flow_series_daily', fn (): array => $api->getFlowSeriesReport(
-                self::REPORT_STATISTICS,
-                $timeframe30d,
-                'daily',
-                $conversionMetricId
-            )],
-        ];
+        foreach ($conversionMetricIds as $conversionMetricId) {
+            $calls = [
+                ['campaign_values_email', fn (): array => $api->getCampaignValuesReport(
+                    self::REPORT_STATISTICS,
+                    $timeframe30d,
+                    $conversionMetricId,
+                    KlaviyoFilter::equals('send_channel', 'email')
+                )],
+                ['campaign_values_sms', fn (): array => $api->getCampaignValuesReport(
+                    self::REPORT_STATISTICS,
+                    $timeframe30d,
+                    $conversionMetricId,
+                    KlaviyoFilter::equals('send_channel', 'sms')
+                )],
+                ['flow_values', fn (): array => $api->getFlowValuesReport(
+                    self::REPORT_STATISTICS,
+                    $timeframe30d,
+                    $conversionMetricId
+                )],
+                ['flow_series_daily', fn (): array => $api->getFlowSeriesReport(
+                    self::REPORT_STATISTICS,
+                    $timeframe30d,
+                    'daily',
+                    $conversionMetricId
+                )],
+            ];
 
-        foreach ($calls as [$reportType, $invoke]) {
-            $this->assertShouldContinue($shouldContinue);
-            try {
-                $response = $invoke();
-                $collection = KlaviyoConvert::reportSnapshots($response, $accountId, $reportType, $snapshotDate);
-                if ($collection->count() > 0) {
-                    ($this->dataProcessor)($collection, 'report_snapshot');
+            $succeeded = false;
+            foreach ($calls as [$reportType, $invoke]) {
+                $this->assertShouldContinue($shouldContinue);
+                try {
+                    $response = $invoke();
+                    $succeeded = true;
+                    $collection = KlaviyoConvert::reportSnapshots($response, $accountId, $reportType, $snapshotDate);
+                    if ($collection->count() > 0) {
+                        ($this->dataProcessor)($collection, 'report_snapshot');
+                    }
+                } catch (Exception $e) {
+                    $classification = KlaviyoErrorClassifier::classify($e);
+                    if ($classification['category'] === 'quota') {
+                        $this->logger?->warning("Klaviyo Reporting API skipped during {$reportType} (quota): " . $e->getMessage());
+                        return;
+                    }
+                    if ($classification['category'] === 'fatal_request') {
+                        $this->logger?->warning("Klaviyo Reporting API rejected conversion_metric_id={$conversionMetricId} during {$reportType}: " . $e->getMessage());
+                        break;
+                    }
+                    throw $e;
                 }
-            } catch (Exception $e) {
-                $classification = KlaviyoErrorClassifier::classify($e);
-                if (in_array($classification['category'], ['quota', 'fatal_request'], true)) {
-                    $this->logger?->warning("Klaviyo Reporting API skipped during {$reportType} ({$classification['category']}): " . $e->getMessage());
-                    return;
-                }
-                throw $e;
+            }
+
+            if ($succeeded) {
+                return;
             }
         }
+    }
+
+    /**
+     * Resolves all matching metric IDs per name (uses resolveAllMetricIds when available on the SDK).
+     *
+     * @param array<int, string> $names
+     * @return array<string, array<int, string>>
+     */
+    private function resolveMetricIdGroups(KlaviyoApi $api, array $names, ?string $preferredIntegration): array
+    {
+        $normalizedPreferred = $preferredIntegration !== null ? strtolower(trim($preferredIntegration)) : '';
+        $effectivePreferred = ($normalizedPreferred !== '' && $normalizedPreferred !== 'all')
+            ? $normalizedPreferred
+            : null;
+
+        if (method_exists($api, 'resolveAllMetricIds')) {
+            return $api->resolveAllMetricIds($names, $effectivePreferred);
+        }
+
+        $wanted = array_values(array_unique(array_filter($names, static fn ($n): bool => is_string($n) && $n !== '')));
+        if ($wanted === []) {
+            return [];
+        }
+
+        $wantedLookup = array_fill_keys($wanted, true);
+        $allByName = [];
+        $preferredByName = [];
+
+        $api->getAllMetricsAndProcess(
+            callback: static function (array $items) use ($wantedLookup, $effectivePreferred, &$allByName, &$preferredByName): void {
+                foreach ($items as $metric) {
+                    $id = (string) ($metric['id'] ?? '');
+                    $attributes = is_array($metric['attributes'] ?? null) ? $metric['attributes'] : [];
+                    $name = (string) ($attributes['name'] ?? '');
+
+                    if ($id === '' || $name === '' || !isset($wantedLookup[$name])) {
+                        continue;
+                    }
+
+                    $allByName[$name][$id] = $id;
+
+                    if ($effectivePreferred !== null) {
+                        $integration = is_array($attributes['integration'] ?? null) ? $attributes['integration'] : [];
+                        $integrationName = strtolower(trim((string) ($integration['name'] ?? '')));
+                        $integrationKey = strtolower(trim((string) ($integration['key'] ?? '')));
+
+                        if ($integrationName === $effectivePreferred || $integrationKey === $effectivePreferred) {
+                            $preferredByName[$name][$id] = $id;
+                        }
+                    }
+                }
+            }
+        );
+
+        $resolved = [];
+        foreach ($allByName as $name => $idsMap) {
+            if (!empty($preferredByName[$name])) {
+                $resolved[$name] = array_values($preferredByName[$name]);
+            } else {
+                $resolved[$name] = array_values($idsMap);
+            }
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * Sums multiple metric-aggregate responses across metric IDs by (dimensions, date) so
+     * multi-integration metrics (e.g. Placed Order from WooCommerce + API) combine additively.
+     *
+     * @param array<int, array<string, mixed>> $pages
+     * @return array<string, mixed>
+     */
+    private function mergeMetricAggregatePages(array $pages): array
+    {
+        $dateSet = [];
+        $buckets = [];
+
+        foreach ($pages as $page) {
+            $attrs = is_array($page['data']['attributes'] ?? null) ? $page['data']['attributes'] : $page;
+            $dates = is_array($attrs['dates'] ?? null) ? $attrs['dates'] : [];
+            $seriesList = is_array($attrs['data'] ?? null) ? $attrs['data'] : [];
+
+            foreach ($dates as $d) {
+                $day = substr((string) $d, 0, 10);
+                if ($day !== '') {
+                    $dateSet[$day] = $day;
+                }
+            }
+
+            foreach ($seriesList as $series) {
+                $dims = is_array($series['dimensions'] ?? null) ? array_values($series['dimensions']) : [];
+                $dimKey = json_encode($dims, JSON_THROW_ON_ERROR);
+                if (!isset($buckets[$dimKey])) {
+                    $buckets[$dimKey] = ['dimensions' => $dims, 'measurements' => []];
+                }
+
+                $measurements = is_array($series['measurements'] ?? null) ? $series['measurements'] : [];
+                foreach ($measurements as $mKey => $values) {
+                    if (!is_array($values)) {
+                        continue;
+                    }
+                    foreach ($dates as $idx => $d) {
+                        $day = substr((string) $d, 0, 10);
+                        if ($day === '' || !array_key_exists($idx, $values) || $values[$idx] === null) {
+                            continue;
+                        }
+                        $prev = $buckets[$dimKey]['measurements'][$mKey][$day] ?? 0.0;
+                        $buckets[$dimKey]['measurements'][$mKey][$day] = $prev + (is_numeric($values[$idx]) ? (float) $values[$idx] : 0.0);
+                    }
+                }
+            }
+        }
+
+        if ($dateSet === [] || $buckets === []) {
+            return [];
+        }
+
+        ksort($dateSet);
+        $sortedDates = array_values($dateSet);
+        $mergedSeries = [];
+
+        foreach ($buckets as $bucket) {
+            $outMeasurements = [];
+            foreach ($bucket['measurements'] as $mKey => $dayMap) {
+                $arr = [];
+                foreach ($sortedDates as $day) {
+                    $arr[] = $dayMap[$day] ?? 0.0;
+                }
+                $outMeasurements[$mKey] = $arr;
+            }
+            $mergedSeries[] = [
+                'dimensions' => $bucket['dimensions'],
+                'measurements' => $outMeasurements,
+            ];
+        }
+
+        return [
+            'data' => [
+                'type' => 'metric-aggregate',
+                'attributes' => [
+                    'dates' => $sortedDates,
+                    'data' => $mergedSeries,
+                ],
+            ],
+        ];
     }
 
     /**
